@@ -1,0 +1,11 @@
+[
+  {
+    "guest_id": "G-000001",
+    "name": "Nguyen Van An",
+    "phone": "0900000001",
+    "host_company": "Example Tech JSC",
+    "host_person": "Tran Thi Binh",
+    "purpose": "Meeting",
+    "checked_in_at": "2026-11-01T09:15:00"
+  }
+]

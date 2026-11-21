@@ -1,0 +1,70 @@
+# Server side of the robot. robot-client runs outside Docker, on the robot: it needs the mic,
+# speaker and camera. LiveKit itself is not included: LIVEKIT_URL must be reachable from containers.
+name: receptionist-robot
+
+services:
+  mcp-guest:
+    build: ./mcp-guest
+    # Only what it needs. No published port: the tools have no auth and can read guest records.
+    environment:
+      TAVILY_API_KEY: ${TAVILY_API_KEY:-}
+      MCP_HOST: 0.0.0.0
+      MCP_PORT: "8001"
+      GUEST_DB: /data/mock_guests.json
+      # Check-in times are local time: the robot reads them out to guests.
+      TZ: ${TZ:-Asia/Ho_Chi_Minh}
+    volumes:
+      - guest-data:/data
+    restart: unless-stopped
+
+  token-server:
+    build: ./token-server
+    environment:
+      LIVEKIT_URL: ${LIVEKIT_URL:?set LIVEKIT_URL in .env}
+      LIVEKIT_API_KEY: ${LIVEKIT_API_KEY:?set LIVEKIT_API_KEY in .env}
+      LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET:?set LIVEKIT_API_SECRET in .env}
+      AGENT_NAME: ${AGENT_NAME:-technopark-receptionist}
+      ROBOT_KEYS: ${ROBOT_KEYS:-}
+      ROBOT_SHARED_KEY: ${ROBOT_SHARED_KEY:-}  # only so an old .env stops the server instead of opening it
+    ports:
+      - "8000:8000"
+    restart: unless-stopped
+
+  # Vector store of the guests' long-term memories (Mem0 runs inside the agent).
+  # Bound to localhost: it holds guest memories and has no auth. The port is for running
+  # the agent outside Docker; dashboard at http://localhost:6333/dashboard.
+  qdrant:
+    image: qdrant/qdrant:v1.20.0
+    ports:
+      - "127.0.0.1:6333:6333"
+    volumes:
+      - qdrant-data:/qdrant/storage
+    restart: unless-stopped
+
+  agent:
+    build: ./agent
+    env_file: .env
+    environment:
+      # These replace values in .env that only make sense outside a container.
+      MCP_GUEST_URL: http://mcp-guest:8001/mcp
+      MEM0_QDRANT_URL: http://qdrant:6333
+      PERSONA_DB: /data/persona.db
+      TZ: ${TZ:-Asia/Ho_Chi_Minh}
+    volumes:
+      - mem0-history:/home/app/.mem0  # Mem0's SQLite history of memory changes
+      - agent-data:/data  # persona.db: the robot persona of each guest
+    depends_on:
+      mcp-guest:
+        condition: service_healthy
+      qdrant:
+        condition: service_started
+    init: true
+    # Must outlast the agent's SHUTDOWN_TIMEOUT_S (45 s), or guest memories are lost on `docker stop`.
+    stop_grace_period: 90s
+    restart: unless-stopped
+
+volumes:
+  guest-data:
+  qdrant-data:
+  mem0-history:
+  agent-data:

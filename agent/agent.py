@@ -1,0 +1,306 @@
+"""Technopark receptionist: LiveKit Agents worker with a realtime speech-to-speech model.
+
+Run:  python agent.py dev      (local development, connects to LIVEKIT_URL)
+      python agent.py start    (production)
+"""
+
+import asyncio
+import logging
+import os
+import threading
+from pathlib import Path
+
+from dotenv import load_dotenv
+from google.genai import types as genai_types
+from livekit import api
+from livekit.agents import (
+    Agent,
+    AgentSession,
+    APIConnectOptions,
+    JobContext,
+    JobProcess,
+    RunContext,
+    UserStateChangedEvent,
+    WorkerOptions,
+    cli,
+    function_tool,
+    get_job_context,
+    mcp,
+    room_io,
+)
+# Plugins must be imported at module level (they register on the main thread).
+from livekit.agents.utils import images
+from livekit.agents.voice import VoiceActivityVideoSampler
+from livekit.plugins import google, openai
+from openai.types.realtime.realtime_audio_input_turn_detection import ServerVad
+
+import memory as memory_store
+import persona as persona_store
+from memory import MemoryStore, to_messages
+from persona import PERSONA_FIELDS, validate
+from prompts import GREETING, RETURNING_GREETING, build_instructions
+
+load_dotenv(Path(__file__).resolve().parent.parent / ".env")  # project-root .env
+logger = logging.getLogger("receptionist")
+
+AGENT_NAME = os.getenv("AGENT_NAME", "technopark-receptionist")
+MCP_GUEST_URL = os.getenv("MCP_GUEST_URL", "http://localhost:8001/mcp")
+REALTIME_PROVIDER = os.getenv("REALTIME_PROVIDER", "openai")  # openai | azure | gemini | vertex
+# Gemini takes frames as a live video input. OpenAI and Azure store each frame as a permanent
+# conversation item, so the cost of every turn would keep growing: they stay audio-only.
+VIDEO_ENABLED = REALTIME_PROVIDER in ("gemini", "vertex")
+REALTIME_CONNECT_TIMEOUT_S = float(os.getenv("REALTIME_CONNECT_TIMEOUT_S", "30"))
+IDLE_TIMEOUT_S = float(os.getenv("IDLE_TIMEOUT_S", "45"))
+VAD_THRESHOLD = float(os.getenv("VAD_THRESHOLD", "0.8"))  # higher = less sensitive
+VAD_SILENCE_MS = int(os.getenv("VAD_SILENCE_MS", "600"))  # pause that ends the user's turn
+# Fallback for a session that doesn't say who is talking (a client without a user picker).
+MEMORY_USER_ID = os.getenv("MEMORY_USER_ID", "guest-1")
+# The default 10 s can kill the job while a guest's memories are still being deleted.
+SHUTDOWN_TIMEOUT_S = 45
+
+
+def build_turn_detection() -> ServerVad:
+    """Server VAD with a tunable threshold; the plugin defaults trigger on lobby noise."""
+    return ServerVad(
+        type="server_vad",
+        threshold=VAD_THRESHOLD,
+        prefix_padding_ms=300,
+        silence_duration_ms=VAD_SILENCE_MS,
+        create_response=True,
+        interrupt_response=True,
+    )
+
+
+def build_realtime_model():
+    if REALTIME_PROVIDER == "azure":
+        # Reads AZURE_OPENAI_ENDPOINT and AZURE_OPENAI_API_KEY from the environment.
+        model = openai.realtime.RealtimeModel.with_azure(
+            azure_deployment=os.environ["AZURE_OPENAI_REALTIME_DEPLOYMENT"],
+            voice=os.getenv("REALTIME_VOICE", "marin"),
+            # Azure's plugin default (threshold 0.5, 200 ms silence) lets speaker echo
+            # and lobby noise cancel the robot mid-sentence.
+            turn_detection=build_turn_detection(),
+            input_audio_noise_reduction="far_field",
+        )
+        # with_azure() doesn't forward conn_options; the default 10 s handshake
+        # timeout is too short for some Azure hosts.
+        model._opts.conn_options = APIConnectOptions(
+            max_retry=3, retry_interval=2.0, timeout=REALTIME_CONNECT_TIMEOUT_S
+        )
+        return model
+    if VIDEO_ENABLED:
+        return google.realtime.RealtimeModel(
+            # gemini reads GOOGLE_API_KEY. vertex reads the service account key named by
+            # GOOGLE_APPLICATION_CREDENTIALS, which also gives the project.
+            vertexai=REALTIME_PROVIDER == "vertex",
+            model=os.getenv("GEMINI_REALTIME_MODEL", "gemini-3.8-live"),
+            voice=os.getenv("REALTIME_VOICE", "Puck"),
+            temperature=0.6,
+            # The plugin default upscales every frame to 1024 px on the audio event loop.
+            # The camera already sends the size we want (CAMERA_WIDTH, CAMERA_HEIGHT).
+            image_encode_options=images.EncodeOptions(format="JPEG", quality=75),
+            # Video fills the context fast; without this Gemini cuts the session short.
+            context_window_compression=genai_types.ContextWindowCompressionConfig(
+                sliding_window=genai_types.SlidingWindow()
+            ),
+        )
+    return openai.realtime.RealtimeModel(
+        model=os.getenv("OPENAI_REALTIME_MODEL", "gpt-realtime"),
+        voice=os.getenv("REALTIME_VOICE", "marin"),
+        temperature=0.7,
+        turn_detection=build_turn_detection(),
+        input_audio_noise_reduction="far_field",
+    )
+
+
+async def hang_up() -> None:
+    """Delete the room: disconnects the robot and ends the session."""
+    ctx = get_job_context()
+    await ctx.api.room.delete_room(api.DeleteRoomRequest(room=ctx.room.name))
+
+
+class Receptionist(Agent):
+    def __init__(self, user_id: str, memories: list[dict], persona: dict[str, str]) -> None:
+        super().__init__(instructions=build_instructions(memories, persona, vision=VIDEO_ENABLED))
+        self.user_id = user_id
+        self.memories = memories  # kept to rebuild the instructions when the persona changes
+        self.pending: tuple[str, str] | None = None  # proposed persona change, not saved yet
+        self.forget_requested = False
+
+    # Stays here rather than on the MCP server: it needs the job context and the playout.
+    @function_tool
+    async def end_conversation(self, context: RunContext) -> None:
+        """End the conversation after the guest says goodbye. Say your farewell first."""
+        await context.wait_for_playout()
+        await hang_up()
+
+    @function_tool
+    async def forget_guest(self, context: RunContext) -> str:
+        """Erase everything remembered about this guest, at their explicit request."""
+        self.forget_requested = True
+        # Must return text: a tool returning None gets no reply, and the robot would go silent.
+        return "Everything will be erased when the conversation ends. Tell the guest."
+
+    # Here, not on the MCP server: the guest id must come from the agent, not from the model.
+    @function_tool
+    async def propose_persona_change(self, context: RunContext, field: str, value: str) -> str:
+        """Note that the guest wants to change one of your persona attributes. Does NOT save it.
+
+        Args:
+            field: The attribute: name, self_pronoun, guest_pronoun, tone or language.
+            value: The new value the guest wants.
+        """
+        if err := validate(field, value):
+            return err
+        self.pending = (field, value.strip())
+        return (
+            f"Not saved yet. Ask the guest to confirm: change {PERSONA_FIELDS[field].description} "
+            f"to '{value.strip()}'? Call confirm_persona_change only after a clear yes."
+        )
+
+    @function_tool
+    async def confirm_persona_change(self, context: RunContext) -> str:
+        """Save the change just proposed. Call it only after the guest clearly agreed."""
+        if not self.pending:
+            return "Nothing has been proposed. Call propose_persona_change first."
+        field, value = self.pending
+        self.pending = None
+        store = persona_store.store
+        try:
+            await asyncio.to_thread(lambda: store().set(self.user_id, field, value))
+            persona = await asyncio.to_thread(lambda: store().get(self.user_id))
+        except Exception:
+            logger.exception("persona save failed user=%s field=%s", self.user_id, field)
+            return (
+                "Not saved because of a technical problem. Use the new value for this "
+                "conversation, and tell the guest you may not remember it next time."
+            )
+        logger.info("persona changed user=%s field=%s", self.user_id, field)
+        try:
+            await self.update_instructions(
+                build_instructions(self.memories, persona, vision=VIDEO_ENABLED)
+            )
+        except Exception:
+            # Saved anyway: the next session starts with it. The model still has the change
+            # in the conversation, so it can follow it for the rest of this one.
+            logger.exception("instructions update failed user=%s", self.user_id)
+        return f"Saved: {field} = '{value}'. Use it from now on and confirm it to the guest."
+
+
+def prewarm(proc: JobProcess) -> None:
+    """Load the memory embedding model before a guest arrives. In a thread: the first run
+    downloads the model, which would outlast the process start timeout."""
+
+    def warm() -> None:
+        try:
+            persona_store.store()
+        except Exception:
+            logger.exception("persona table setup failed; will retry when a session starts")
+        try:
+            memory_store.warm_up()
+        except Exception:
+            logger.exception("memory warm-up failed; will retry when a session starts")
+
+    threading.Thread(target=warm, daemon=True).start()
+
+
+async def entrypoint(ctx: JobContext) -> None:
+    await ctx.connect()
+
+    user_id = ctx.job.metadata or MEMORY_USER_ID
+    memory = MemoryStore(user_id)
+
+    async def load_memories() -> list[dict]:
+        try:
+            memories = await memory.load()
+            logger.info("memory loaded user=%s count=%d", user_id, len(memories))
+            return memories
+        except Exception:
+            logger.exception("memory load failed; continuing without memory")
+            return []
+
+    async def load_persona() -> dict[str, str]:
+        try:
+            load = asyncio.to_thread(lambda: persona_store.store().get(user_id))
+            return await asyncio.wait_for(load, timeout=5)
+        except Exception:
+            logger.exception("persona load failed; using the default persona")
+            return persona_store.defaults()
+
+    memories, persona = await asyncio.gather(load_memories(), load_persona())
+    receptionist = Receptionist(user_id, memories, persona)
+
+    session = AgentSession(
+        llm=build_realtime_model(),
+        mcp_servers=[
+            mcp.MCPServerHTTP(
+                url=MCP_GUEST_URL,
+                timeout=10,
+                # Per-call limit (default 5 s); must outlast web_search's 15 s Tavily timeout.
+                client_session_timeout_seconds=20,
+            )
+        ],
+        user_away_timeout=IDLE_TIMEOUT_S,
+        # Same rate either way: Gemini reports the guest as speaking only when they interrupt, so
+        # the default sampler stays at 0.3 fps and a paper held up during a question arrives too late.
+        video_sampler=VoiceActivityVideoSampler(speaking_fps=1.0, silent_fps=1.0),
+    )
+
+    @session.on("user_state_changed")
+    def _on_user_state(ev: UserStateChangedEvent) -> None:
+        if ev.new_state == "away":
+            asyncio.create_task(_idle_goodbye())
+
+    async def _idle_goodbye() -> None:
+        logger.info("guest idle, closing session")
+        handle = session.generate_reply(
+            instructions="The guest has been silent for a while. Say a brief, polite goodbye "
+            "in the language of the conversation (Vietnamese if unsure)."
+        )
+        await handle.wait_for_playout()
+        await hang_up()
+
+    # Runs after the room is gone, so a slow LLM never delays the conversation.
+    async def _save_memory() -> None:
+        try:
+            if receptionist.forget_requested:
+                try:
+                    await asyncio.to_thread(lambda: persona_store.store().delete(user_id))
+                except Exception:
+                    logger.exception("persona erase failed user=%s", user_id)
+                await memory.forget()
+                logger.info("memory erased user=%s", memory.user_id)
+                return
+            messages = to_messages(session.history)
+            if not messages:
+                logger.info("memory not updated: no guest speech in this session")
+                return
+            await memory.save(messages)
+            logger.info("memory saved user=%s", memory.user_id)
+        except Exception:
+            logger.exception("memory update failed; this session was not saved")
+
+    ctx.add_shutdown_callback(_save_memory)
+
+    await session.start(
+        room=ctx.room,
+        agent=receptionist,
+        room_options=room_io.RoomOptions(
+            video_input=VIDEO_ENABLED,
+            # If the session dies (model or network error), this sends the robot back to idle.
+            # Without it the robot waits in the room forever with its mic and camera on.
+            delete_room_on_close=True,
+        ),
+    )
+    await session.generate_reply(instructions=RETURNING_GREETING if memories else GREETING)
+
+
+if __name__ == "__main__":
+    cli.run_app(
+        WorkerOptions(
+            entrypoint_fnc=entrypoint,
+            prewarm_fnc=prewarm,
+            agent_name=AGENT_NAME,
+            shutdown_process_timeout=SHUTDOWN_TIMEOUT_S,
+        )
+    )

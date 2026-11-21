@@ -1,0 +1,13 @@
+# Add this file when REALTIME_PROVIDER=vertex. It mounts the service account key named by
+# GOOGLE_APPLICATION_CREDENTIALS in .env, so the key stays out of the image.
+#   docker compose -f docker-compose.yml -f docker-compose.vertex.yml up -d --build
+services:
+  agent:
+    environment:
+      GOOGLE_APPLICATION_CREDENTIALS: /run/secrets/google_credentials
+    secrets:
+      - google_credentials
+
+secrets:
+  google_credentials:
+    file: ${GOOGLE_APPLICATION_CREDENTIALS:?set GOOGLE_APPLICATION_CREDENTIALS in .env}

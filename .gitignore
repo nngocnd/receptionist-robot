@@ -1,0 +1,7 @@
+.venv/
+.env
+credential*.json
+__pycache__/
+agent/memory_data/
+*.pyc
+agent/*.db

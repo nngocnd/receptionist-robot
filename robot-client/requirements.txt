@@ -1,0 +1,6 @@
+livekit==1.1.21
+sounddevice==0.5.6
+opencv-python==5.0.0.93
+numpy
+httpx
+python-dotenv

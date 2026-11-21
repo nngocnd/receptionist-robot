@@ -1,0 +1,4 @@
+livekit-api==1.2.2
+fastapi
+uvicorn
+python-dotenv

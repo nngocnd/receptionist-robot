@@ -1,0 +1,8 @@
+Dockerfile
+.dockerignore
+.env*
+credential*.json
+# Guest records live in the /data volume, never in the image.
+mock_guests.json
+__pycache__/
+*.pyc
