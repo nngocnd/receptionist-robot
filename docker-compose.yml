@@ -26,6 +26,12 @@ services:
       AGENT_NAME: ${AGENT_NAME:-technopark-receptionist}
       ROBOT_KEYS: ${ROBOT_KEYS:-}
       ROBOT_SHARED_KEY: ${ROBOT_SHARED_KEY:-}  # only so an old .env stops the server instead of opening it
+      # Guests' ID codes (hashes only). Add one: docker compose exec token-server python new_user_code.py guest-3
+      USER_CODES_FILE: /data/user_codes.json
+      CODE_MAX_FAILURES: ${CODE_MAX_FAILURES:-5}
+      CODE_LOCKOUT_S: ${CODE_LOCKOUT_S:-300}
+    volumes:
+      - token-data:/data
     ports:
       - "8000:8000"
     restart: unless-stopped
@@ -68,3 +74,4 @@ volumes:
   qdrant-data:
   mem0-history:
   agent-data:
+  token-data:

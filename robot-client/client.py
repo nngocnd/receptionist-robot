@@ -1,11 +1,12 @@
 """Technopark receptionist robot client.
 
-Idle -> activation (pick who is talking for the MVP; swap `wait_for_activation` for a
-GPIO button or wake-word detector plus FaceID) -> fetch token -> join LiveKit room -> stream mic,
+Idle -> activation (the guest types their ID code; the wake word comes before it later) ->
+token server maps the code to a guest and returns a token -> join LiveKit room -> stream mic,
 publish the camera, play agent audio -> room closes (goodbye / idle timeout) -> back to idle.
 """
 
 import asyncio
+import getpass
 import logging
 import os
 from pathlib import Path
@@ -34,7 +35,10 @@ CAMERA_HEIGHT = int(os.getenv("CAMERA_HEIGHT", "480"))
 CAMERA_FPS = float(os.getenv("CAMERA_FPS", "5"))
 CAMERA_PREVIEW = os.getenv("CAMERA_PREVIEW", "1") != "0"  # show what the camera sees in a window
 CAMERA_MAX_BITRATE = 1_000_000  # enough for the model to read a badge or a sheet of paper
-ROBOT_USERS = [u.strip() for u in os.getenv("ROBOT_USERS", "guest-1,guest-2").split(",") if u.strip()]
+
+
+class CodeRefused(Exception):
+    """The token server refused the ID code: wrong (403) or too many wrong tries (429)."""
 
 
 def _device(value: str | None) -> int | str | None:
@@ -42,21 +46,28 @@ def _device(value: str | None) -> int | str | None:
 
 
 async def wait_for_activation() -> str:
-    """MVP trigger and identity: pick a number. Replace with button / wake word and FaceID."""
-    menu = "  ".join(f"{i}={user}" for i, user in enumerate(ROBOT_USERS, 1))
+    """Activation: the guest types their ID code, hidden as they type. Returns the code as typed;
+    only the token server knows who it belongs to. Swap the prompt for a keypad; the wake word
+    (Roadmap step 8) goes before it."""
     while True:
-        choice = (await asyncio.to_thread(input, f"\n[idle] Who is talking? {menu}: ")).strip()
-        if choice.isdigit() and 1 <= int(choice) <= len(ROBOT_USERS):
-            return ROBOT_USERS[int(choice) - 1]
+        code = await asyncio.to_thread(getpass.getpass, "\n[idle] Enter your ID code: ")
+        if code.strip():
+            return code.strip()
 
 
-async def fetch_token(user_id: str) -> dict:
+async def fetch_token(code: str) -> dict:
     async with httpx.AsyncClient(timeout=10) as client:
-        resp = await client.get(
+        resp = await client.post(
             f"{TOKEN_SERVER_URL}/token",
-            params={"identity": ROBOT_ID, "user_id": user_id},
+            json={"identity": ROBOT_ID, "code": code},
             headers={"x-robot-key": ROBOT_KEY},
         )
+        if resp.status_code == 403:
+            left = resp.json().get("detail", {}).get("tries_left")
+            raise CodeRefused(f"wrong code ({left} tries left)" if left is not None else "wrong code")
+        if resp.status_code == 429:
+            wait = resp.headers.get("Retry-After", "?")
+            raise CodeRefused(f"too many wrong codes, try again in {wait} s")
         resp.raise_for_status()
         return resp.json()
 
@@ -99,8 +110,7 @@ async def publish_camera(room: rtc.Room) -> Camera | None:
     return camera
 
 
-async def run_session(user_id: str) -> None:
-    info = await fetch_token(user_id)
+async def run_session(info: dict) -> None:
     loop = asyncio.get_running_loop()
     room = rtc.Room(loop=loop)
     done = asyncio.Event()
@@ -155,9 +165,18 @@ async def run_session(user_id: str) -> None:
 
 async def main() -> None:
     while True:
-        user_id = await wait_for_activation()
+        code = await wait_for_activation()
         try:
-            await run_session(user_id)
+            info = await fetch_token(code)
+        except CodeRefused as e:
+            print(f"[idle] {e}")
+            continue
+        except Exception:
+            log.exception("token request failed")
+            await asyncio.sleep(2)
+            continue
+        try:
+            await run_session(info)
         except Exception:
             log.exception("session failed")
             await asyncio.sleep(2)

@@ -5,8 +5,11 @@ Run:  python agent.py dev      (local development, connects to LIVEKIT_URL)
 """
 
 import asyncio
+from dataclasses import dataclass
+import json
 import logging
 import os
+import re
 import threading
 from pathlib import Path
 
@@ -53,8 +56,9 @@ REALTIME_CONNECT_TIMEOUT_S = float(os.getenv("REALTIME_CONNECT_TIMEOUT_S", "30")
 IDLE_TIMEOUT_S = float(os.getenv("IDLE_TIMEOUT_S", "45"))
 VAD_THRESHOLD = float(os.getenv("VAD_THRESHOLD", "0.8"))  # higher = less sensitive
 VAD_SILENCE_MS = int(os.getenv("VAD_SILENCE_MS", "600"))  # pause that ends the user's turn
-# Fallback for a session that doesn't say who is talking (a client without a user picker).
+# Only for a session with no job metadata at all (console mode, the Agents playground).
 MEMORY_USER_ID = os.getenv("MEMORY_USER_ID", "guest-1")
+USER_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")  # same rule as token-server's user_codes.py
 # The default 10 s can kill the job while a guest's memories are still being deleted.
 SHUTDOWN_TIMEOUT_S = 45
 
@@ -113,10 +117,48 @@ def build_realtime_model():
     )
 
 
+@dataclass(frozen=True)
+class JobInfo:
+    """Who is talking and why the session started. Set by the token server, never by the model."""
+
+    user_id: str
+    trigger: str = "wake_word"  # "wake_word" (the guest started it) | "schedule" (Roadmap step 9)
+    meeting_id: str | None = None
+
+
+def parse_job_metadata(raw: str) -> JobInfo:
+    """Token-server dispatch metadata: {"user_id": ..., "trigger": ..., "meeting_id": ...}.
+
+    Empty metadata (console mode, the Agents playground) uses MEMORY_USER_ID. Anything else that
+    doesn't parse raises ValueError: guessing a user would mix one guest's memories into another's.
+    """
+    if not raw:
+        return JobInfo(MEMORY_USER_ID)
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as e:
+        raise ValueError("job metadata is not JSON") from e
+    if not isinstance(data, dict):
+        raise ValueError("job metadata is not a JSON object")
+    user_id, trigger, meeting_id = data.get("user_id"), data.get("trigger"), data.get("meeting_id")
+    if not isinstance(user_id, str) or not USER_ID.match(user_id):
+        raise ValueError(f"bad user_id in job metadata: {user_id!r}")
+    if trigger not in ("wake_word", "schedule"):
+        raise ValueError(f"bad trigger in job metadata: {trigger!r}")
+    if meeting_id is not None and not isinstance(meeting_id, str):
+        raise ValueError(f"bad meeting_id in job metadata: {meeting_id!r}")
+    return JobInfo(user_id, trigger, meeting_id)
+
+
 async def hang_up() -> None:
     """Delete the room: disconnects the robot and ends the session."""
     ctx = get_job_context()
-    await ctx.api.room.delete_room(api.DeleteRoomRequest(room=ctx.room.name))
+    try:
+        await ctx.api.room.delete_room(api.DeleteRoomRequest(room=ctx.room.name))
+    except api.TwirpError as e:
+        # The idle goodbye and the model's end_conversation can both hang up: already gone.
+        if e.code != "not_found":
+            raise
 
 
 class Receptionist(Agent):
@@ -207,7 +249,15 @@ def prewarm(proc: JobProcess) -> None:
 async def entrypoint(ctx: JobContext) -> None:
     await ctx.connect()
 
-    user_id = ctx.job.metadata or MEMORY_USER_ID
+    try:
+        job = parse_job_metadata(ctx.job.metadata)
+    except ValueError:
+        # Delete the room so the robot goes back to idle instead of waiting for an agent.
+        logger.exception("refusing session in room %s", ctx.room.name)
+        await hang_up()
+        return
+    user_id = job.user_id
+    logger.info("session start user=%s trigger=%s meeting=%s", user_id, job.trigger, job.meeting_id)
     memory = MemoryStore(user_id)
 
     async def load_memories() -> list[dict]:

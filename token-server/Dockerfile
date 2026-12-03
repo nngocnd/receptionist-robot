@@ -10,6 +10,9 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY . .
 
+# The token-data volume takes this owner on first use, so new_user_code.py can write to it.
+RUN mkdir /data && chown app:app /data
+
 USER app
 EXPOSE 8000
 

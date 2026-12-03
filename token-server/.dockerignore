@@ -4,3 +4,5 @@ Dockerfile
 credential*.json
 __pycache__/
 *.pyc
+user_codes.json
+user_codes.tmp

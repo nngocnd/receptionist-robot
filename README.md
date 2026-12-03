@@ -8,7 +8,7 @@ A speech-to-speech receptionist that speaks Vietnamese and English. The robot ru
  camera ────────────────────► publish ─►                     ─►   (1 frame/s, Gemini only)
  speaker ◄──────────────────── subscribe ◄─                  ◄─   tools:
     │                                                              ├ end_conversation
-    └─ GET /token ─► token-server (mints JWT + dispatches agent)   └ MCP ─► mcp-guest
+    └ POST /token ─► token-server (ID code → guest, JWT, dispatch)  └ MCP ─► mcp-guest
                                                                        ├ search_knowledge_base → kb_data/*.md
                                                                        ├ web_search → Tavily
                                                                        └ register_guest, lookup_guest
@@ -16,10 +16,10 @@ A speech-to-speech receptionist that speaks Vietnamese and English. The robot ru
 
 | Folder | What it is |
 |---|---|
-| `robot-client/` | Runs on the robot. Pick who is talking, it joins a room, streams the mic (with echo cancellation and noise suppression) and the camera, and plays the agent's audio. It goes back to idle when the room closes. |
+| `robot-client/` | Runs on the robot. The guest types their ID code, it joins a room, streams the mic (with echo cancellation and noise suppression) and the camera, and plays the agent's audio. It goes back to idle when the room closes. |
 | `agent/` | LiveKit Agents worker. Holds the persona and VI/EN rules (`prompts.py`) and the goodbye and idle hang-up. It gets every other tool from the MCP server. |
 | `mcp-guest/` | MCP server (streamable HTTP, `:8001/mcp`) with the KB retriever, web search, and a mock guest registry stored in `mock_guests.json`. |
-| `token-server/` | FastAPI `GET /token`. It creates a fresh room for each conversation and dispatches the agent `technopark-receptionist` into it. |
+| `token-server/` | FastAPI `POST /token`. It maps the guest's ID code to their user id, creates a fresh room for each conversation and dispatches the agent `technopark-receptionist` into it. |
 
 **Session memory.** The realtime model's chat context lasts as long as the room. The session ends when the guest says goodbye (the model calls `end_conversation`), after `IDLE_TIMEOUT_S` of silence, or when the session fails on a model or network error. At that point the room is deleted, the chat context goes with it, and the robot returns to idle.
 
@@ -38,6 +38,8 @@ cp .env.example .env   # fill in LIVEKIT_*, OPENAI_API_KEY (or GOOGLE_API_KEY), 
 ```
 
 All components read the single `.env` in the project root.
+
+**Guest ID codes.** Give each guest a code with `python token-server/new_user_code.py guest-1` (random 8 digits, or pass your own as a second argument). The code is printed once; only its SHA-256 is saved, in `token-server/user_codes.json` (`USER_CODES_FILE`), which is not committed. The token server rereads the file when it changes. To revoke a code, delete its line. After `CODE_MAX_FAILURES` wrong codes (default 5) within `CODE_LOCKOUT_S` (default 300 s), that robot is refused until the window passes. Under Docker the file lives in the `token-data` volume: `docker compose exec token-server python new_user_code.py guest-1`.
 
 ## Run (4 terminals)
 
@@ -76,7 +78,7 @@ To deploy the agent to LiveKit Cloud, run `lk agent create` from `agent/`, then 
 - **Camera:** `CAMERA_DEVICE` takes an index, a path or a stream URL, and an empty value turns the camera off. Raise `CAMERA_WIDTH` and `CAMERA_HEIGHT` if the model can't read small text. A "Robot camera" window shows the picture during a conversation; closing it doesn't stop the camera. Set `CAMERA_PREVIEW=0` on a robot without a screen.
 - **Knowledge base:** `mcp-guest/kb_data/*.md` currently holds **sample data**, so replace it. Each `## ` section is one chunk. Matching ignores Vietnamese diacritics. When the KB grows past a few dozen pages, swap `mcp-guest/tools/kb.py` for a vector index.
 - **Echo:** if the robot interrupts itself, tune `AEC_STREAM_DELAY_MS` (the speaker-to-mic latency, usually 30–150 ms) or use a mic array with hardware AEC.
-- **Activation:** replace `wait_for_activation()` in `client.py` with a GPIO button or wake-word detector. It returns the user id. This is the hook for the expansion features.
+- **Activation:** `wait_for_activation()` in `client.py` asks for the ID code in the terminal; swap the prompt for a keypad, and put the wake word before it. It returns the code, not a user id. This is the hook for the expansion features.
 
 ## Expansion hooks
 
@@ -84,7 +86,7 @@ To deploy the agent to LiveKit Cloud, run `lk agent create` from `agent/`, then 
 |---|---|
 | Wake word | `robot-client/client.py`: `wait_for_activation()` (e.g. openWakeWord or Porcupine) |
 | FaceID | Recognize faces on the robot, then send the identity as participant attributes or metadata before joining |
-| FaceID memory | Return the FaceID identity from `wait_for_activation()` in `client.py` instead of asking |
+| FaceID memory | Recognize on the robot or the server, but the token server must still decide the user id (as it does for ID codes) |
 
 ## What was verified
 

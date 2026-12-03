@@ -5,3 +5,4 @@ __pycache__/
 agent/memory_data/
 *.pyc
 agent/*.db
+token-server/user_codes.json
