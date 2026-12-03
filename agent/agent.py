@@ -20,6 +20,7 @@ from livekit.agents import (
     Agent,
     AgentSession,
     APIConnectOptions,
+    ConversationItemAddedEvent,
     JobContext,
     JobProcess,
     RunContext,
@@ -37,9 +38,8 @@ from livekit.agents.voice import VoiceActivityVideoSampler
 from livekit.plugins import google, openai
 from openai.types.realtime.realtime_audio_input_turn_detection import ServerVad
 
-import memory as memory_store
 import persona as persona_store
-from memory import MemoryStore, to_messages
+from memory_api import MemoryContext, create_memory
 from persona import PERSONA_FIELDS, validate
 from prompts import GREETING, RETURNING_GREETING, build_instructions
 
@@ -59,8 +59,10 @@ VAD_SILENCE_MS = int(os.getenv("VAD_SILENCE_MS", "600"))  # pause that ends the 
 # Only for a session with no job metadata at all (console mode, the Agents playground).
 MEMORY_USER_ID = os.getenv("MEMORY_USER_ID", "guest-1")
 USER_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")  # same rule as token-server's user_codes.py
-# The default 10 s can kill the job while a guest's memories are still being deleted.
-SHUTDOWN_TIMEOUT_S = 45
+MEMORY = create_memory()  # Postgres memory (memory_pg/), through memory_api.py
+FORGET_TIMEOUT_S = 5  # in a tool call, while the guest waits; retried at shutdown on failure
+# The default 10 s would kill the job during the final memory flush. Must outlast it.
+SHUTDOWN_TIMEOUT_S = MEMORY.flush_timeout_s + 10
 
 
 def build_turn_detection() -> ServerVad:
@@ -162,12 +164,34 @@ async def hang_up() -> None:
 
 
 class Receptionist(Agent):
-    def __init__(self, user_id: str, memories: list[dict], persona: dict[str, str]) -> None:
-        super().__init__(instructions=build_instructions(memories, persona, vision=VIDEO_ENABLED))
+    def __init__(
+        self, user_id: str, session_id: str, mem: MemoryContext, persona: dict[str, str]
+    ) -> None:
+        super().__init__(
+            instructions=build_instructions(
+                mem.notes, persona, vision=VIDEO_ENABLED, consent=mem.consent
+            )
+        )
         self.user_id = user_id
-        self.memories = memories  # kept to rebuild the instructions when the persona changes
+        self.session_id = session_id
+        # Kept to rebuild the instructions when the persona or the consent changes.
+        self.notes = mem.notes
+        self.consent = mem.consent
+        self.persona = persona
         self.pending: tuple[str, str] | None = None  # proposed persona change, not saved yet
-        self.forget_requested = False
+        self.forgotten = False  # forget_guest ran: nothing of this session is stored
+        self.forget_pending = False  # it failed: retry at shutdown
+
+    async def _refresh_instructions(self) -> None:
+        try:
+            await self.update_instructions(
+                build_instructions(
+                    self.notes, self.persona, vision=VIDEO_ENABLED, consent=self.consent
+                )
+            )
+        except Exception:
+            # The model still has the change in the conversation, so it can follow it.
+            logger.exception("instructions update failed user=%s", self.user_id)
 
     # Stays here rather than on the MCP server: it needs the job context and the playout.
     @function_tool
@@ -179,9 +203,45 @@ class Receptionist(Agent):
     @function_tool
     async def forget_guest(self, context: RunContext) -> str:
         """Erase everything remembered about this guest, at their explicit request."""
-        self.forget_requested = True
-        # Must return text: a tool returning None gets no reply, and the robot would go silent.
-        return "Everything will be erased when the conversation ends. Tell the guest."
+        self.forgotten = True
+        self.notes = ""
+        try:
+            await asyncio.to_thread(lambda: persona_store.store().delete(self.user_id))
+        except Exception:
+            logger.exception("persona erase failed user=%s", self.user_id)
+        try:
+            await asyncio.wait_for(MEMORY.forget(self.user_id), FORGET_TIMEOUT_S)
+        except Exception:
+            logger.exception("memory erase failed user=%s; retrying at session end", self.user_id)
+            self.forget_pending = True
+            # Must return text: a tool returning None gets no reply, and the robot goes silent.
+            return "Everything will be erased when the conversation ends. Tell the guest."
+        return "Everything about the guest has been erased. Tell the guest."
+
+    # Here, not on the MCP server: the guest id must come from the agent, not from the model.
+    @function_tool
+    async def record_memory_consent(self, context: RunContext, agreed: bool) -> str:
+        """Save the guest's answer to whether you may remember them for next visits.
+
+        Args:
+            agreed: True only if the guest clearly said yes.
+        """
+        if self.forgotten:
+            return "The guest asked to be forgotten in this conversation. Nothing is stored."
+        if self.consent == "unavailable":
+            return "Memory is not available right now. Tell the guest you can't remember them today."
+        try:
+            await MEMORY.set_consent(self.user_id, self.session_id, agreed)
+        except Exception:
+            logger.exception("consent save failed user=%s", self.user_id)
+            return "Not saved because of a technical problem. Tell the guest you'll ask next time."
+        self.consent = "granted" if agreed else "refused"
+        if not agreed:
+            self.notes = ""
+        await self._refresh_instructions()
+        if agreed:
+            return "Saved: you may remember this guest. Thank them briefly and carry on."
+        return "Saved: nothing about this guest will be remembered. Acknowledge it briefly."
 
     # Here, not on the MCP server: the guest id must come from the agent, not from the model.
     @function_tool
@@ -218,20 +278,15 @@ class Receptionist(Agent):
                 "conversation, and tell the guest you may not remember it next time."
             )
         logger.info("persona changed user=%s field=%s", self.user_id, field)
-        try:
-            await self.update_instructions(
-                build_instructions(self.memories, persona, vision=VIDEO_ENABLED)
-            )
-        except Exception:
-            # Saved anyway: the next session starts with it. The model still has the change
-            # in the conversation, so it can follow it for the rest of this one.
-            logger.exception("instructions update failed user=%s", self.user_id)
+        self.persona = persona
+        # Saved anyway if this fails: the next session starts with it.
+        await self._refresh_instructions()
         return f"Saved: {field} = '{value}'. Use it from now on and confirm it to the guest."
 
 
 def prewarm(proc: JobProcess) -> None:
-    """Load the memory embedding model before a guest arrives. In a thread: the first run
-    downloads the model, which would outlast the process start timeout."""
+    """Set up the persona table and prune old episodic memory before a guest arrives. In a
+    thread, so a slow database never delays the process start."""
 
     def warm() -> None:
         try:
@@ -239,7 +294,7 @@ def prewarm(proc: JobProcess) -> None:
         except Exception:
             logger.exception("persona table setup failed; will retry when a session starts")
         try:
-            memory_store.warm_up()
+            MEMORY.warm_up()
         except Exception:
             logger.exception("memory warm-up failed; will retry when a session starts")
 
@@ -258,16 +313,19 @@ async def entrypoint(ctx: JobContext) -> None:
         return
     user_id = job.user_id
     logger.info("session start user=%s trigger=%s meeting=%s", user_id, job.trigger, job.meeting_id)
-    memory = MemoryStore(user_id)
+    session_id = ctx.room.name
 
-    async def load_memories() -> list[dict]:
+    async def load_memory() -> MemoryContext:
         try:
-            memories = await memory.load()
-            logger.info("memory loaded user=%s count=%d", user_id, len(memories))
-            return memories
-        except Exception:
+            mem = await MEMORY.load(user_id)
+        except Exception:  # load() shouldn't raise; a bug in it must not cost the session
             logger.exception("memory load failed; continuing without memory")
-            return []
+            mem = MemoryContext()
+        logger.info(
+            "memory loaded user=%s consent=%s notes=%d chars load_ms=%.0f",
+            user_id, mem.consent, len(mem.notes), mem.load_ms,
+        )
+        return mem
 
     async def load_persona() -> dict[str, str]:
         try:
@@ -277,8 +335,8 @@ async def entrypoint(ctx: JobContext) -> None:
             logger.exception("persona load failed; using the default persona")
             return persona_store.defaults()
 
-    memories, persona = await asyncio.gather(load_memories(), load_persona())
-    receptionist = Receptionist(user_id, memories, persona)
+    mem, persona = await asyncio.gather(load_memory(), load_persona())
+    receptionist = Receptionist(user_id, session_id, mem, persona)
 
     session = AgentSession(
         llm=build_realtime_model(),
@@ -310,27 +368,37 @@ async def entrypoint(ctx: JobContext) -> None:
         await handle.wait_for_playout()
         await hang_up()
 
-    # Runs after the room is gone, so a slow LLM never delays the conversation.
-    async def _save_memory() -> None:
+    # Every finished turn goes to the memory queue; extraction runs in the background.
+    @session.on("conversation_item_added")
+    def _on_item(ev: ConversationItemAddedEvent) -> None:
+        item = ev.item
+        if receptionist.forgotten or getattr(item, "type", None) != "message":
+            return
         try:
-            if receptionist.forget_requested:
-                try:
-                    await asyncio.to_thread(lambda: persona_store.store().delete(user_id))
-                except Exception:
-                    logger.exception("persona erase failed user=%s", user_id)
-                await memory.forget()
-                logger.info("memory erased user=%s", memory.user_id)
-                return
-            messages = to_messages(session.history)
-            if not messages:
-                logger.info("memory not updated: no guest speech in this session")
-                return
-            await memory.save(messages)
-            logger.info("memory saved user=%s", memory.user_id)
+            MEMORY.enqueue(user_id, session_id, item.role, item.text_content or "")
         except Exception:
-            logger.exception("memory update failed; this session was not saved")
+            logger.exception("memory enqueue failed")
 
-    ctx.add_shutdown_callback(_save_memory)
+    # Runs after the room is gone, so a slow LLM never delays the conversation.
+    async def _flush_memory() -> None:
+        try:
+            if receptionist.forget_pending:
+                await MEMORY.forget(user_id)
+                return
+            if receptionist.forgotten:
+                return
+            await asyncio.wait_for(MEMORY.flush(user_id, session_id), MEMORY.flush_timeout_s)
+        except TimeoutError:
+            logger.error("memory flush timed out user=%s: the last batch was lost", user_id)
+        except Exception:
+            logger.exception("memory flush failed user=%s: the last batch was lost", user_id)
+        finally:
+            try:
+                await asyncio.wait_for(MEMORY.aclose(), 5)
+            except Exception:
+                logger.exception("memory close failed")
+
+    ctx.add_shutdown_callback(_flush_memory)
 
     await session.start(
         room=ctx.room,
@@ -342,7 +410,7 @@ async def entrypoint(ctx: JobContext) -> None:
             delete_room_on_close=True,
         ),
     )
-    await session.generate_reply(instructions=RETURNING_GREETING if memories else GREETING)
+    await session.generate_reply(instructions=RETURNING_GREETING if mem.notes else GREETING)
 
 
 if __name__ == "__main__":

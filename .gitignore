@@ -2,7 +2,10 @@
 .env
 credential*.json
 __pycache__/
-agent/memory_data/
 *.pyc
 agent/*.db
 token-server/user_codes.json
+agent/evals/memory/out/
+agent/evals/out/
+agent/*.db-shm
+agent/*.db-wal

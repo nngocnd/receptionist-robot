@@ -2,7 +2,9 @@ Dockerfile
 .dockerignore
 .env*
 credential*.json
-memory_data/
 __pycache__/
 *.pyc
 *.db
+tests/
+evals/
+pytest.ini

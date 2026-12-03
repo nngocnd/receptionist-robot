@@ -36,16 +36,35 @@ services:
       - "8000:8000"
     restart: unless-stopped
 
-  # Vector store of the guests' long-term memories (Mem0 runs inside the agent).
-  # Bound to localhost: it holds guest memories and has no auth. The port is for running
-  # the agent outside Docker; dashboard at http://localhost:6333/dashboard.
-  qdrant:
-    image: qdrant/qdrant:v1.20.0
+  # Long-term guest memory (agent/memory_pg). Bound to localhost: it holds guest data.
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-receptionist}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-receptionist}
+      TZ: ${TZ:-Asia/Ho_Chi_Minh}
     ports:
-      - "127.0.0.1:6333:6333"
+      - "127.0.0.1:5433:5432"  # 5433: a local Postgres often has 5432
     volumes:
-      - qdrant-data:/qdrant/storage
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
     restart: unless-stopped
+
+  # Applies agent/migrations/ once, then exits; the agent waits for it.
+  agent-migrate:
+    build: ./agent
+    command: ["python", "-m", "memory_pg.migrate"]
+    environment:
+      MEMORY_PG_DSN: postgresql://${POSTGRES_USER:-receptionist}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-receptionist}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
 
   agent:
     build: ./agent
@@ -53,25 +72,24 @@ services:
     environment:
       # These replace values in .env that only make sense outside a container.
       MCP_GUEST_URL: http://mcp-guest:8001/mcp
-      MEM0_QDRANT_URL: http://qdrant:6333
+      MEMORY_PG_DSN: postgresql://${POSTGRES_USER:-receptionist}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-receptionist}
       PERSONA_DB: /data/persona.db
       TZ: ${TZ:-Asia/Ho_Chi_Minh}
     volumes:
-      - mem0-history:/home/app/.mem0  # Mem0's SQLite history of memory changes
       - agent-data:/data  # persona.db: the robot persona of each guest
     depends_on:
       mcp-guest:
         condition: service_healthy
-      qdrant:
-        condition: service_started
+      agent-migrate:
+        condition: service_completed_successfully
     init: true
-    # Must outlast the agent's SHUTDOWN_TIMEOUT_S (45 s), or guest memories are lost on `docker stop`.
+    # Must outlast the agent's SHUTDOWN_TIMEOUT_S (60 s with the default extract timeout), or the
+    # last memory batch is lost on `docker stop`.
     stop_grace_period: 90s
     restart: unless-stopped
 
 volumes:
   guest-data:
-  qdrant-data:
-  mem0-history:
   agent-data:
   token-data:
+  postgres-data:
