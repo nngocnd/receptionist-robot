@@ -9,3 +9,5 @@ agent/evals/memory/out/
 agent/evals/out/
 agent/*.db-shm
 agent/*.db-wal
+
+logs/

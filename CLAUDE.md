@@ -10,7 +10,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
  
 ## Commands
  
-All four components read the single `.env` in the repo root. Use the venv at `.venv` (Windows: `.venv\Scripts\python.exe`). Tests exist only for the Postgres memory (`agent/tests/`, see `memory_pg/` below); there is no linter config.
+All four components read the single `.env` in the repo root. Use the venv at `.venv` (Windows: `.venv\Scripts\python.exe`). Tests exist only in `agent/tests/`: the Postgres memory (see `memory_pg/` below) and the persona; there is no linter config.
  
 ```bash
 pip install -r agent/requirements.txt -r mcp-guest/requirements.txt -r token-server/requirements.txt -r robot-client/requirements.txt
@@ -89,7 +89,7 @@ Work in this order. Finish and test a step before starting the next; do not buil
 | 4 | Tavily web search (`web_search`) | Done |
 | 5 | User identification by ID code | Done |
 | 6 | Long-term memory on Postgres | Done: unit tests and eval pass, manual test on the robot passed (consent, facts, update). Mem0 and Qdrant removed. Not yet tried on the robot: two guests, Postgres down, `forget_guest` |
-| 7 | Rename robot (persona memory) | Mostly done: check the name field |
+| 7 | Rename robot (persona memory) | Done in code: `name` is a persona field, unit tests pass (`tests/test_persona.py`). Not yet tried on the robot: rename by voice, then a second session |
 | 8 | Wake word "Hey Dyno" | To do |
 | 9 | Meeting setup + scheduled wake-up | To do |
 | 10 | Voice ID (ReDimNet2) | Later |
@@ -128,8 +128,12 @@ Start session → load memory → build instruction → Voice agent → tools
 - Decided (2026-12-03): follow `docs/step6-memory.md`; from the backup branch only the infrastructure was reused (pool, migrations, redaction, compose). The robot asks each guest once for consent before anything is stored. Episodic rows are deleted after 90 days. The extraction model is `openai/gpt-6-luna`, chosen by the user from the eval results. After the manual test, Mem0, Qdrant and the `MEMORY_BACKEND` flag were removed; old Mem0 memories (test data) were not migrated.
  
 ### Step 7: rename robot
+
+Design and how-to: `docs/step7-rename.md`.
  
 - Check that the robot name is a field in `PERSONA_FIELDS` and that a confirmed change takes effect in the same session through `update_instructions`.
+- Checked (2026-12-04): both hold, covered by `agent/tests/test_persona.py`. Persona values are collapsed to one line (`persona.normalize`), so a name cannot add lines to the system prompt.
+- Robot test (2026-12-04): a renamed "Dyno" was said "Đai-nô" in the session but "đi-nô" in the next one: once the guest's audio is gone, the voice model reads the spelling the Vietnamese way. Fix: field `name_pronunciation`, passed as `pronunciation` with a new name, saved with it in one confirm, and cleared when the name changes without one.
  
 ### Step 8: wake word
  
@@ -155,7 +159,7 @@ Start session → load memory → build instruction → Voice agent → tools
  
 ### Engineering
  
-- Add unit tests for `persona.py`, PII removal, and the code → `user_id` mapping in token-server. Add ruff.
+- Add unit tests for PII removal and the code → `user_id` mapping in token-server (`persona.py` has them). Add ruff.
 - Log latency: end of user speech → start of robot reply, and memory load time at session start.
  
 ## Notes

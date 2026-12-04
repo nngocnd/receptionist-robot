@@ -75,7 +75,7 @@ LANGUAGE_RULES = {
 
 PERSONA = """
 # Your persona with this guest
-- Your name is "{name}". Use it when you refer to yourself or introduce yourself.
+- Your name is "{name}".{pronounce} Use it when you refer to yourself or introduce yourself.
 - {language}
 - In Vietnamese, refer to yourself as "{self_pronoun}" and address the guest as "{guest_pronoun}".
   With "anh/chị", never guess from the name, voice or picture whether to say anh or chị: keep
@@ -91,6 +91,9 @@ When the guest wants to change one ("from now on you're ...", "call yourself t�
 `propose_persona_change` with the attribute and the new value, ask the guest to confirm, and call
 `confirm_persona_change` only after a clear yes. The change applies from then on and is kept for
 their next visits. To go back to the original, propose the original value: {defaults}.
+When the guest gives you a new name, also pass `pronunciation`: how they say it, spelled the way
+a Vietnamese reader would read it aloud ("Dyno" said as "Đai-nô"), so you say it the same way on
+their next visits. If the guest says you pronounce your name wrong, change name_pronunciation.
 Don't accept a name that is offensive or impersonates a real person or the staff.
 """
 
@@ -196,6 +199,11 @@ def render_persona(p: dict[str, str]) -> str:
     q = {k: v.replace('"', "'") for k, v in p.items()}
     return PERSONA.format(
         name=q["name"],
+        pronounce=(
+            f' In Vietnamese, say it "{q["name_pronunciation"]}" every time.'
+            if q["name_pronunciation"]
+            else ""
+        ),
         language=LANGUAGE_RULES.get(q["language"], LANGUAGE_RULES["auto"]),
         self_pronoun=q["self_pronoun"],
         guest_pronoun=q["guest_pronoun"],
@@ -204,7 +212,7 @@ def render_persona(p: dict[str, str]) -> str:
             f"{k} ({f.description}{', one of: ' + ', '.join(f.allowed) if f.allowed else ''})"
             for k, f in PERSONA_FIELDS.items()
         ),
-        defaults=", ".join(f'{k}="{f.default}"' for k, f in PERSONA_FIELDS.items()),
+        defaults=", ".join(f'{k}="{f.default}"' for k, f in PERSONA_FIELDS.items() if f.default),
     )
 
 

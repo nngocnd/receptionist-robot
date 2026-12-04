@@ -40,7 +40,7 @@ from openai.types.realtime.realtime_audio_input_turn_detection import ServerVad
 
 import persona as persona_store
 from memory_api import MemoryContext, create_memory
-from persona import PERSONA_FIELDS, validate
+from persona import PERSONA_FIELDS, normalize, validate
 from prompts import GREETING, RETURNING_GREETING, build_instructions
 
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")  # project-root .env
@@ -178,7 +178,7 @@ class Receptionist(Agent):
         self.notes = mem.notes
         self.consent = mem.consent
         self.persona = persona
-        self.pending: tuple[str, str] | None = None  # proposed persona change, not saved yet
+        self.pending: dict[str, str] | None = None  # proposed persona change, not saved yet
         self.forgotten = False  # forget_guest ran: nothing of this session is stored
         self.forget_pending = False  # it failed: retry at shutdown
 
@@ -245,19 +245,33 @@ class Receptionist(Agent):
 
     # Here, not on the MCP server: the guest id must come from the agent, not from the model.
     @function_tool
-    async def propose_persona_change(self, context: RunContext, field: str, value: str) -> str:
+    async def propose_persona_change(
+        self, context: RunContext, field: str, value: str, pronunciation: str = ""
+    ) -> str:
         """Note that the guest wants to change one of your persona attributes. Does NOT save it.
 
         Args:
-            field: The attribute: name, self_pronoun, guest_pronoun, tone or language.
+            field: The attribute: name, name_pronunciation, self_pronoun, guest_pronoun, tone
+                or language.
             value: The new value the guest wants.
+            pronunciation: Only with field "name": how the guest says the name, spelled the way
+                a Vietnamese reader would say it aloud, e.g. "Đai-nô" for "Dyno". Leave it empty
+                if the name is read as it is written.
         """
         if err := validate(field, value):
             return err
-        self.pending = (field, value.strip())
+        changes = {field: normalize(value)}
+        if field == "name":
+            # A new name without a pronunciation must not keep the old name's pronunciation.
+            pron = normalize(pronunciation)
+            if pron and (err := validate("name_pronunciation", pron)):
+                return err
+            changes["name_pronunciation"] = pron
+        self.pending = changes
+        said = f" (read '{changes['name_pronunciation']}')" if changes.get("name_pronunciation") else ""
         return (
             f"Not saved yet. Ask the guest to confirm: change {PERSONA_FIELDS[field].description} "
-            f"to '{value.strip()}'? Call confirm_persona_change only after a clear yes."
+            f"to '{changes[field]}'{said}? Call confirm_persona_change only after a clear yes."
         )
 
     @function_tool
@@ -265,23 +279,25 @@ class Receptionist(Agent):
         """Save the change just proposed. Call it only after the guest clearly agreed."""
         if not self.pending:
             return "Nothing has been proposed. Call propose_persona_change first."
-        field, value = self.pending
+        changes = self.pending
         self.pending = None
+        fields = ",".join(changes)
         store = persona_store.store
         try:
-            await asyncio.to_thread(lambda: store().set(self.user_id, field, value))
+            await asyncio.to_thread(lambda: store().update(self.user_id, changes))
             persona = await asyncio.to_thread(lambda: store().get(self.user_id))
         except Exception:
-            logger.exception("persona save failed user=%s field=%s", self.user_id, field)
+            logger.exception("persona save failed user=%s fields=%s", self.user_id, fields)
             return (
                 "Not saved because of a technical problem. Use the new value for this "
                 "conversation, and tell the guest you may not remember it next time."
             )
-        logger.info("persona changed user=%s field=%s", self.user_id, field)
+        logger.info("persona changed user=%s fields=%s", self.user_id, fields)
         self.persona = persona
         # Saved anyway if this fails: the next session starts with it.
         await self._refresh_instructions()
-        return f"Saved: {field} = '{value}'. Use it from now on and confirm it to the guest."
+        saved = ", ".join(f"{k} = '{v}'" for k, v in changes.items())
+        return f"Saved: {saved}. Use it from now on and confirm it to the guest."
 
 
 def prewarm(proc: JobProcess) -> None:

@@ -30,6 +30,10 @@ class PersonaField:
 # The defaults are how the robot behaves for a guest who changed nothing.
 PERSONA_FIELDS: dict[str, PersonaField] = {
     "name": PersonaField("Tên khách gọi robot", "Techie"),
+    # How to say the name, spelled as Vietnamese is read ("Dyno" -> "Đai-nô"). The voice model
+    # reads a foreign spelling the Vietnamese way ("đi-nô") once the guest's audio is gone.
+    # "" = read the name as written. Cleared when the name changes without one.
+    "name_pronunciation": PersonaField("Cách đọc tên robot", "", max_len=40),
     "self_pronoun": PersonaField("Robot tự xưng", "em", ["em", "mình", "tớ", "tôi"]),
     "guest_pronoun": PersonaField(
         "Robot gọi khách", "anh/chị", ["anh/chị", "anh", "chị", "bạn", "cậu", "quý khách"]
@@ -43,12 +47,18 @@ PERSONA_FIELDS: dict[str, PersonaField] = {
 }
 
 
+def normalize(value: str) -> str:
+    """One line, single spaces. A free-form value (the name) goes into the system prompt: a
+    newline in it would start a line of its own there, e.g. a fake "# New rules" heading."""
+    return " ".join(value.split())
+
+
 def validate(field: str, value: str) -> str | None:
     """An error message for the model, or None if the value is valid."""
     spec = PERSONA_FIELDS.get(field)
     if spec is None:
         return f"Không có thuộc tính '{field}'. Các thuộc tính hợp lệ: {list(PERSONA_FIELDS)}"
-    value = value.strip()
+    value = normalize(value)
     if not value or len(value) > spec.max_len:
         return f"Giá trị rỗng hoặc dài quá {spec.max_len} ký tự. Hãy hỏi khách giá trị khác."
     if spec.allowed and value not in spec.allowed:
@@ -87,20 +97,25 @@ class PersonaStore:
         return {k: overrides.get(k, f.default) for k, f in PERSONA_FIELDS.items()}
 
     def set(self, guest_id: str, field: str, value: str) -> None:
-        """Store one value. The caller validates it first: `field` goes into a JSON path."""
-        if field not in PERSONA_FIELDS:
-            raise ValueError(f"unknown persona field {field!r}")
-        with self._lock:
-            self.conn.execute(
-                """
-                INSERT INTO persona_memory (guest_id, persona) VALUES (?, json_object(?, ?))
-                ON CONFLICT(guest_id) DO UPDATE SET
-                  persona = json_set(persona, ?, ?),
-                  updated_at = CURRENT_TIMESTAMP
-                """,
-                (guest_id, field, value, f"$.{field}", value),
-            )
-            self.conn.commit()
+        self.update(guest_id, {field: value})
+
+    def update(self, guest_id: str, changes: dict[str, str]) -> None:
+        """Store several values in one transaction. The caller validates them first: each field
+        goes into a JSON path."""
+        for field in changes:
+            if field not in PERSONA_FIELDS:
+                raise ValueError(f"unknown persona field {field!r}")
+        with self._lock, self.conn:  # commits, or rolls back on error
+            for field, value in changes.items():
+                self.conn.execute(
+                    """
+                    INSERT INTO persona_memory (guest_id, persona) VALUES (?, json_object(?, ?))
+                    ON CONFLICT(guest_id) DO UPDATE SET
+                      persona = json_set(persona, ?, ?),
+                      updated_at = CURRENT_TIMESTAMP
+                    """,
+                    (guest_id, field, value, f"$.{field}", value),
+                )
 
     def delete(self, guest_id: str) -> None:
         """Back to the defaults: when the guest asks to be forgotten."""
