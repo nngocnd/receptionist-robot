@@ -1,9 +1,14 @@
-"""The client's state machine (Roadmap step 8, docs/step8-wakeword.md; step 9 adds reminders).
+"""The client's state machine (Roadmap step 8, docs/step8-wakeword.md; step 9 reminders,
+docs/step9-schedule.md).
 
 IDLE --wake--> IDENTIFYING --identify() done--> CONNECTING --room joined--> IN_SESSION
-  ^                 | timeout                        ^                          | room closed
-  |                 v                                | reminder (step 9)        v
-  +------------- COOLDOWN <--------------------------+ <------------------- COOLDOWN
+  ^                 | timeout                                                   | room closed
+  |                 v                                                           v
+  +------------- COOLDOWN <------------------------------------------------- COOLDOWN
+
+A reminder: IDLE --> CONNECTING --> IN_SESSION (the announcement, no identification) --room closed-->
+IDENTIFYING, without COOLDOWN or wake word: someone speaks within the listen window -> identify()
+and a normal session, as after a wake word; nobody -> COOLDOWN -> IDLE.
 
 The controller holds no audio or network code: it drives a Robot (client.py), so every transition
 can be tested with a fake one. Only IDLE accepts a wake or a reminder; anything else is ignored.
@@ -41,8 +46,9 @@ class Robot(Protocol):
     def play(self, sound: str) -> None:
         """Start a short sound and return at once: wake, sleep, error."""
 
-    async def identify(self) -> Grant | None:
-        """The grant for the identified guest, or None for an anonymous session."""
+    async def identify(self, after_reminder: str | None = None) -> Grant | None:
+        """The grant for the identified guest, or None for an anonymous session. after_reminder:
+        the meeting just announced, passed to the token server with the code."""
 
     async def fetch_token(self, code: str | None) -> Grant:
         """code None: anonymous session. Raises TokenServerUnreachable."""
@@ -53,6 +59,9 @@ class Robot(Protocol):
     async def wait_quiet(self) -> None:
         """Return when the speaker has played everything queued."""
 
+    async def wait_for_speech(self, timeout: float) -> bool:
+        """After a reminder: True as soon as someone speaks (or presses Enter), False after timeout."""
+
     def reset_detector(self) -> None:
         """Clear the wake word detector's audio and scores."""
 
@@ -61,12 +70,19 @@ class Robot(Protocol):
 class Timing:
     identify_timeout_s: float = 20.0
     cooldown_s: float = 1.5
+    listen_window_s: float = 30.0  # after a reminder, how long to wait for someone to speak
+    announce_max_s: float = 60.0  # the announcement room is left after this, if still open
+
+
+# fetch_grant of a reminder: the grant, or None if the meeting is no longer pending (409).
+ReminderGrant = Callable[[], Awaitable[Grant | None]]
 
 
 @dataclass(frozen=True)
 class _Start:
     trigger: str  # "wake_word" | "schedule"
-    fetch_grant: Callable[[], Awaitable[Grant]] | None = None  # schedule: the reminder's grant
+    fetch_grant: ReminderGrant | None = None  # schedule: the reminder's grant
+    meeting_id: str | None = None  # schedule: the meeting announced
 
 
 class Controller:
@@ -90,13 +106,12 @@ class Controller:
         self._starts.put_nowait(_Start("wake_word"))
         return True
 
-    def request_reminder(self, fetch_grant: Callable[[], Awaitable[Grant]]) -> bool:
-        """Roadmap step 9: start a reminder session, skipping IDENTIFYING (the meeting gives the
-        guest). Only from IDLE; returns False otherwise, and the caller retries later."""
+    def request_reminder(self, fetch_grant: ReminderGrant, meeting_id: str | None = None) -> bool:
+        """Roadmap step 9: announce a meeting, then listen for whoever answers. Only from IDLE;
+        returns False otherwise, and the scheduler tries again later."""
         if self._state is not State.IDLE or self._starts.full():
-            log.info("reminder refused in state %s", self._state.value)
             return False
-        self._starts.put_nowait(_Start("schedule", fetch_grant))
+        self._starts.put_nowait(_Start("schedule", fetch_grant, meeting_id))
         return True
 
     async def run(self) -> None:
@@ -109,24 +124,50 @@ class Controller:
     async def cycle(self, start: _Start) -> None:
         """One activation, from leaving IDLE back to IDLE."""
         try:
-            grant = await self._get_grant(start)
-            if grant is not None:
-                await self._session(grant)
+            if start.trigger == "schedule":
+                await self._reminder(start)
+            else:
+                await self._activation()
         except asyncio.CancelledError:
             raise
         except Exception:
             log.exception("activation failed")
         await self._cooldown()
 
-    async def _get_grant(self, start: _Start) -> Grant | None:
-        if start.trigger == "schedule":
-            self._set(State.CONNECTING)
-            return await self._fetch(start.fetch_grant)
+    async def _activation(self, after_reminder: str | None = None) -> None:
+        grant = await self._identify(after_reminder)
+        if grant is not None:
+            await self._session(grant)
 
+    async def _reminder(self, start: _Start) -> None:
+        """The announcement session, then straight to IDENTIFYING with a listen window."""
+        self._set(State.CONNECTING)
+        grant = await self._fetch(start.fetch_grant)
+        if grant is None:  # no longer pending (409), or the token server failed
+            return
+        await self._session(grant, timeout=self._timing.announce_max_s)
+
+        # Already awake: no wake word, no cooldown. Whoever answers is identified first.
+        self._set(State.IDENTIFYING)
+        try:
+            await self._robot.wait_quiet()  # the end of the announcement must not count as speech
+            heard = await self._robot.wait_for_speech(self._timing.listen_window_s)
+        except Exception:
+            log.exception("listening after the reminder failed")
+            heard = False
+        if not heard:
+            log.info("nobody answered the reminder within %.0f s", self._timing.listen_window_s)
+            self._robot.play("sleep")
+            return
+        await self._activation(after_reminder=start.meeting_id)
+
+    async def _identify(self, after_reminder: str | None) -> Grant | None:
         self._set(State.IDENTIFYING)
         self._robot.play("wake")
         try:
-            grant = await asyncio.wait_for(self._robot.identify(), self._timing.identify_timeout_s)
+            grant = await asyncio.wait_for(
+                self._robot.identify(after_reminder), self._timing.identify_timeout_s
+            )
         except TimeoutError:
             log.info("identify timed out after %.0f s", self._timing.identify_timeout_s)
             self._robot.play("sleep")
@@ -144,7 +185,7 @@ class Controller:
             return grant
         return await self._fetch(lambda: self._robot.fetch_token(None))
 
-    async def _fetch(self, fetch: Callable[[], Awaitable[Grant]]) -> Grant | None:
+    async def _fetch(self, fetch: Callable[[], Awaitable[Grant | None]]) -> Grant | None:
         try:
             return await fetch()
         except Exception:
@@ -152,9 +193,13 @@ class Controller:
             self._robot.play("error")
             return None
 
-    async def _session(self, grant: Grant) -> None:
+    async def _session(self, grant: Grant, timeout: float | None = None) -> None:
         try:
-            await self._robot.run_session(grant, joined=lambda: self._set(State.IN_SESSION))
+            await asyncio.wait_for(
+                self._robot.run_session(grant, joined=lambda: self._set(State.IN_SESSION)), timeout
+            )
+        except TimeoutError:
+            log.warning("room still open after %.0f s; leaving it", timeout)
         except Exception:
             log.exception("session failed")
 

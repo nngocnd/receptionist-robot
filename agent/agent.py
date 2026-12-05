@@ -6,6 +6,7 @@ Run:  python agent.py dev      (local development, connects to LIVEKIT_URL)
 
 import asyncio
 from dataclasses import dataclass
+from datetime import datetime
 import json
 import logging
 import os
@@ -38,10 +39,18 @@ from livekit.agents.voice import VoiceActivityVideoSampler
 from livekit.plugins import google, openai
 from openai.types.realtime.realtime_audio_input_turn_detection import ServerVad
 
+import meetings
 import persona as persona_store
 from memory_api import MemoryContext, create_memory
 from persona import PERSONA_FIELDS, normalize, validate
-from prompts import GREETING, RETURNING_GREETING, build_instructions
+from prompts import (
+    ANNOUNCE_GENERIC,
+    GREETING,
+    RETURNING_GREETING,
+    announce_instructions,
+    build_announcer_instructions,
+    build_instructions,
+)
 
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")  # project-root .env
 logger = logging.getLogger("receptionist")
@@ -58,8 +67,14 @@ VAD_THRESHOLD = float(os.getenv("VAD_THRESHOLD", "0.8"))  # higher = less sensit
 VAD_SILENCE_MS = int(os.getenv("VAD_SILENCE_MS", "600"))  # pause that ends the user's turn
 # Only for a session with no job metadata at all (console mode, the Agents playground).
 MEMORY_USER_ID = os.getenv("MEMORY_USER_ID", "guest-1")
+CONSOLE_ROBOT_ID = os.getenv("CONSOLE_ROBOT_ID", "robot-01")  # the robot meetings booked there go to
 USER_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")  # same rule as token-server's user_codes.py
+ROBOT_ID = USER_ID  # same rule as token-server's robot_keys.py
 MEMORY = create_memory()  # Postgres memory (memory_pg/), through memory_api.py
+# Roadmap step 9: meetings, in the same database as the memory (docs/step9-schedule.md)
+MEETINGS = meetings.MeetingStore(os.getenv("MEMORY_PG_DSN", ""))
+MEETING_TIMEOUT_S = 5  # a tool call or a session start waits this long for the database
+ANNOUNCE_MAX_S = 45  # the reminder announcement; the robot closes the room itself after 60 s
 FORGET_TIMEOUT_S = 5  # in a tool call, while the guest waits; retried at shutdown on failure
 # The default 10 s would kill the job during the final memory flush. Must outlast it.
 SHUTDOWN_TIMEOUT_S = MEMORY.flush_timeout_s + 10
@@ -124,18 +139,23 @@ class JobInfo:
     """Who is talking and why the session started. Set by the token server, never by the model."""
 
     user_id: str | None  # None: anonymous session (no ID code): no memory, no persona changes
-    trigger: str = "wake_word"  # "wake_word" (the guest started it) | "schedule" (Roadmap step 9)
-    meeting_id: str | None = None
+    trigger: str = "wake_word"  # "wake_word" (the guest started it) | "schedule" (a reminder)
+    meeting_id: str | None = None  # schedule: the meeting to announce
+    robot_id: str | None = None  # the robot in the room: meetings booked here are reminded by it
+    after_reminder: str | None = None  # meeting announced just before; token-server checked owner
 
 
 def parse_job_metadata(raw: str) -> JobInfo:
-    """Token-server dispatch metadata: {"user_id": ..., "trigger": ..., "meeting_id": ...}.
+    """Token-server dispatch metadata:
+    {"user_id", "trigger", "meeting_id", "robot_id", "after_reminder"}.
 
-    "user_id": null is an anonymous session (the guest gave no ID code, Roadmap step 8). Empty metadata (console mode, the Agents playground) uses MEMORY_USER_ID. Anything else that
-    doesn't parse raises ValueError: guessing a user would mix one guest's memories into another's.
+    "user_id": null is an anonymous session (the guest gave no ID code, Roadmap step 8), and always
+    for trigger "schedule" (nobody is identified yet when a reminder starts, step 9). Empty metadata
+    (console mode, the Agents playground) uses MEMORY_USER_ID. Anything else that doesn't parse
+    raises ValueError: guessing a user would mix one guest's memories into another's.
     """
     if not raw:
-        return JobInfo(MEMORY_USER_ID)
+        return JobInfo(MEMORY_USER_ID, robot_id=CONSOLE_ROBOT_ID)
     try:
         data = json.loads(raw)
     except json.JSONDecodeError as e:
@@ -143,13 +163,19 @@ def parse_job_metadata(raw: str) -> JobInfo:
     if not isinstance(data, dict):
         raise ValueError("job metadata is not a JSON object")
     user_id, trigger, meeting_id = data.get("user_id"), data.get("trigger"), data.get("meeting_id")
+    robot_id, after_reminder = data.get("robot_id"), data.get("after_reminder")
     if user_id is not None and (not isinstance(user_id, str) or not USER_ID.match(user_id)):
         raise ValueError(f"bad user_id in job metadata: {user_id!r}")
     if trigger not in ("wake_word", "schedule"):
         raise ValueError(f"bad trigger in job metadata: {trigger!r}")
-    if meeting_id is not None and not isinstance(meeting_id, str):
-        raise ValueError(f"bad meeting_id in job metadata: {meeting_id!r}")
-    return JobInfo(user_id, trigger, meeting_id)
+    if trigger == "schedule" and user_id is not None:
+        raise ValueError("a reminder session must not carry a user_id")
+    for name, value in (("meeting_id", meeting_id), ("after_reminder", after_reminder)):
+        if value is not None and not isinstance(value, str):
+            raise ValueError(f"bad {name} in job metadata: {value!r}")
+    if robot_id is not None and (not isinstance(robot_id, str) or not ROBOT_ID.match(robot_id)):
+        raise ValueError(f"bad robot_id in job metadata: {robot_id!r}")
+    return JobInfo(user_id, trigger, meeting_id, robot_id, after_reminder)
 
 
 async def hang_up() -> None:
@@ -165,12 +191,38 @@ async def hang_up() -> None:
 
 # Tools that store something for the guest: an anonymous session has no one to attach it to.
 GUEST_TOOLS = frozenset(
-    {"forget_guest", "record_memory_consent", "propose_persona_change", "confirm_persona_change"}
+    {
+        "forget_guest", "record_memory_consent", "propose_persona_change", "confirm_persona_change",
+        "propose_meeting", "confirm_meeting", "list_my_meetings", "cancel_meeting",
+    }
 )
 NOT_IDENTIFIED = (
     "This guest has no ID code, so nothing can be stored or kept for next time. Tell the guest "
     "briefly; they can enter their ID code when they start their next conversation."
 )
+NOT_IDENTIFIED_MEETING = (
+    "You need to know who the guest is to book, list or cancel their meetings, and this guest has "
+    "no ID code. Tell them briefly; they can enter their ID code when they start their next "
+    "conversation."
+)
+MEETINGS_DOWN = (
+    "The meeting list can't be reached because of a technical problem. Nothing was changed. "
+    "Apologize and suggest asking the front desk staff or trying again later."
+)
+
+
+def local_now() -> datetime:
+    return datetime.now(MEETINGS.settings.tz)
+
+
+async def forget_everything(user_id: str) -> None:
+    """Memory and meetings, both attempted; raises the first failure (retried at shutdown)."""
+    results = await asyncio.gather(
+        MEMORY.forget(user_id), MEETINGS.forget(user_id), return_exceptions=True
+    )
+    for r in results:
+        if isinstance(r, BaseException):
+            raise r
 
 
 def tool_name(tool) -> str:
@@ -180,15 +232,24 @@ def tool_name(tool) -> str:
 
 class Receptionist(Agent):
     def __init__(
-        self, user_id: str | None, session_id: str, mem: MemoryContext, persona: dict[str, str]
+        self,
+        user_id: str | None,
+        session_id: str,
+        mem: MemoryContext,
+        persona: dict[str, str],
+        robot_id: str | None = None,
+        just_reminded: meetings.Meeting | None = None,
     ) -> None:
         self.user_id = user_id
         self.session_id = session_id
+        self.robot_id = robot_id
         # Kept to rebuild the instructions when the persona or the consent changes.
         self.notes = mem.notes
         self.consent = mem.consent
         self.persona = persona
+        self.just_reminded = just_reminded  # only ever this guest's own meeting
         self.pending: dict[str, str] | None = None  # proposed persona change, not saved yet
+        self.meeting: meetings.Proposal | None = None  # proposed meeting, not saved yet
         self.forgotten = False  # forget_guest ran: nothing of this session is stored
         self.forget_pending = False  # it failed: retry at shutdown
         super().__init__(instructions=self._build_instructions())
@@ -198,12 +259,16 @@ class Receptionist(Agent):
         return self.user_id is not None
 
     def _build_instructions(self) -> str:
+        tz = MEETINGS.settings.tz
+        reminded = self.just_reminded
         return build_instructions(
             self.notes,
             self.persona,
             vision=VIDEO_ENABLED,
             consent=self.consent,
             identified=self.identified,
+            now=meetings.spoken_time(local_now(), tz),
+            just_reminded=(reminded.id, meetings.describe(reminded, tz)) if reminded else None,
         )
 
     async def drop_guest_tools(self) -> None:
@@ -232,12 +297,13 @@ class Receptionist(Agent):
             return NOT_IDENTIFIED
         self.forgotten = True
         self.notes = ""
+        self.meeting = self.just_reminded = None
         try:
             await asyncio.to_thread(lambda: persona_store.store().delete(self.user_id))
         except Exception:
             logger.exception("persona erase failed user=%s", self.user_id)
         try:
-            await asyncio.wait_for(MEMORY.forget(self.user_id), FORGET_TIMEOUT_S)
+            await asyncio.wait_for(forget_everything(self.user_id), FORGET_TIMEOUT_S)
         except Exception:
             logger.exception("memory erase failed user=%s; retrying at session end", self.user_id)
             self.forget_pending = True
@@ -332,6 +398,173 @@ class Receptionist(Agent):
         saved = ", ".join(f"{k} = '{v}'" for k, v in changes.items())
         return f"Saved: {saved}. Use it from now on and confirm it to the guest."
 
+    # --- meetings (Roadmap step 9) -----------------------------------------------------------
+    # Here, not on the MCP server: the meeting belongs to the user id from the job metadata, and
+    # there is deliberately no parameter for another person.
+
+    @function_tool
+    async def propose_meeting(
+        self,
+        context: RunContext,
+        starts_at: str,
+        title: str,
+        with_whom: str,
+        guest_name: str,
+        location: str = "",
+    ) -> str:
+        """Check a meeting the guest wants to book for themselves. Does NOT save it.
+
+        Args:
+            starts_at: When it starts, ISO 8601 with the offset, e.g. 2026-12-07T15:00:00+07:00.
+            title: What the meeting is about; the reminder announces it.
+            with_whom: The person or company the meeting is with.
+            guest_name: The guest's name, as the reminder should say it.
+            location: Where it takes place, if the guest said. Not announced.
+        """
+        if not self.identified:
+            return NOT_IDENTIFIED_MEETING
+        if self.robot_id is None:
+            return "Meetings can't be booked from this device. Tell the guest briefly."
+        s = MEETINGS.settings
+        result = meetings.validate(starts_at, title, with_whom, guest_name, location, local_now(), s)
+        if isinstance(result, str):
+            self.meeting = None
+            return result
+        self.meeting = result
+        remind_at, _ = meetings.reminder_for(result.starts_at, local_now(), s)
+        when = (
+            f"You will remind them aloud at the front desk at {remind_at.astimezone(s.tz):%H:%M}"
+            if remind_at
+            else "It starts too soon for a reminder; tell them so"
+        )
+        return (
+            f"Not saved yet. Read back to {result.guest_name}: a meeting "
+            f"{meetings.describe(result, s.tz)}. {when}, with their name, the time, the topic and "
+            "who it is with. Call confirm_meeting only after a clear yes."
+        )
+
+    @function_tool
+    async def confirm_meeting(self, context: RunContext) -> str:
+        """Save the meeting just proposed. Call it only after the guest clearly agreed."""
+        if not self.identified:
+            return NOT_IDENTIFIED_MEETING
+        if not self.meeting:
+            return "Nothing has been proposed. Call propose_meeting first."
+        proposal, self.meeting = self.meeting, None
+        now = local_now()
+        if proposal.starts_at <= now:
+            return "That time has passed in the meantime. Ask the guest for a new time."
+        try:
+            saved = await asyncio.wait_for(
+                MEETINGS.insert(self.user_id, self.robot_id, self.session_id, proposal, now),
+                MEETING_TIMEOUT_S,
+            )
+        except Exception:
+            logger.exception("meeting save failed user=%s", self.user_id)
+            return (
+                "The meeting could not be saved because of a technical problem, so there will be "
+                "no reminder. Apologize and suggest trying again later."
+            )
+        logger.info("meeting booked user=%s meeting=%s", self.user_id, saved.id)
+        return f"Saved: the meeting {meetings.describe(saved, MEETINGS.settings.tz)}. Confirm it to the guest."
+
+    @function_tool
+    async def list_my_meetings(self, context: RunContext) -> str:
+        """The guest's own upcoming meetings, soonest first."""
+        if not self.identified:
+            return NOT_IDENTIFIED_MEETING
+        try:
+            found = await asyncio.wait_for(MEETINGS.upcoming(self.user_id), MEETING_TIMEOUT_S)
+        except Exception:
+            logger.exception("meeting list failed user=%s", self.user_id)
+            return MEETINGS_DOWN
+        if not found:
+            return "The guest has no upcoming meetings."
+        tz = MEETINGS.settings.tz
+        lines = "\n".join(f"- id {m.id}: {meetings.describe(m, tz)}" for m in found)
+        return f"Upcoming meetings (don't read the ids aloud):\n{lines}"
+
+    @function_tool
+    async def cancel_meeting(self, context: RunContext, meeting_id: str) -> str:
+        """Cancel one of the guest's own meetings, after they confirmed which one.
+
+        Args:
+            meeting_id: The id from list_my_meetings, or of the meeting just announced.
+        """
+        if not self.identified:
+            return NOT_IDENTIFIED_MEETING
+        try:
+            cancelled = await asyncio.wait_for(
+                MEETINGS.cancel(self.user_id, meeting_id), MEETING_TIMEOUT_S
+            )
+        except Exception:
+            logger.exception("meeting cancel failed user=%s", self.user_id)
+            return MEETINGS_DOWN
+        if cancelled is None:
+            return (
+                "No upcoming meeting of this guest has that id. Call list_my_meetings to find it."
+            )
+        logger.info("meeting cancelled user=%s meeting=%s", self.user_id, cancelled.id)
+        return (
+            f"Cancelled: the meeting {meetings.describe(cancelled, MEETINGS.settings.tz)}. "
+            "There will be no reminder. Confirm it to the guest."
+        )
+
+
+class Announcer(Agent):
+    """The reminder announcement (trigger "schedule"): no memory, no tools, nothing stored.
+    The session hears nothing (audio input off) and the entrypoint deletes the room after it."""
+
+    def __init__(self) -> None:
+        super().__init__(instructions=build_announcer_instructions(persona_store.defaults()))
+
+
+def announcement(meeting: meetings.Meeting | None) -> str:
+    if meeting is None:
+        return ANNOUNCE_GENERIC
+    tz = MEETINGS.settings.tz
+    return announce_instructions(
+        meeting.guest_name, f"{meeting.starts_at.astimezone(tz):%H:%M}", meeting.title, meeting.with_whom
+    )
+
+
+async def run_announcement(ctx: JobContext, job: JobInfo) -> None:
+    """Speak first, announce the meeting, end the room. Whoever answers is identified afterwards
+    by the robot, in a new session (docs/step9-schedule.md)."""
+    meeting = None
+    try:
+        if job.meeting_id:
+            meeting = await asyncio.wait_for(MEETINGS.get(job.meeting_id), MEETING_TIMEOUT_S)
+        if meeting is None:
+            logger.warning("meeting %s not found: generic announcement", job.meeting_id)
+    except Exception:
+        logger.exception("meeting %s load failed: generic announcement", job.meeting_id)
+
+    async def _close() -> None:
+        try:
+            await asyncio.wait_for(MEMORY.aclose(), 5)  # the pool the meeting load opened
+        except Exception:
+            logger.exception("database close failed")
+
+    ctx.add_shutdown_callback(_close)
+    session = AgentSession(llm=build_realtime_model())
+    await session.start(
+        room=ctx.room,
+        agent=Announcer(),
+        room_options=room_io.RoomOptions(
+            audio_input=False,  # nothing a bystander says reaches the model
+            video_input=False,
+            delete_room_on_close=True,
+        ),
+    )
+    try:
+        handle = session.generate_reply(instructions=announcement(meeting))
+        await asyncio.wait_for(handle.wait_for_playout(), ANNOUNCE_MAX_S)
+    except Exception:
+        logger.exception("announcement failed meeting=%s", job.meeting_id)
+    finally:
+        await hang_up()
+
 
 def prewarm(proc: JobProcess) -> None:
     """Set up the persona table and prune old episodic memory before a guest arrives. In a
@@ -361,7 +594,13 @@ async def entrypoint(ctx: JobContext) -> None:
         await hang_up()
         return
     user_id = job.user_id
-    logger.info("session start user=%s trigger=%s meeting=%s", user_id, job.trigger, job.meeting_id)
+    logger.info(
+        "session start user=%s trigger=%s meeting=%s after_reminder=%s",
+        user_id, job.trigger, job.meeting_id, job.after_reminder,
+    )
+    if job.trigger == "schedule":
+        await run_announcement(ctx, job)
+        return
     session_id = ctx.room.name
 
     async def load_memory() -> MemoryContext:
@@ -388,8 +627,19 @@ async def entrypoint(ctx: JobContext) -> None:
             logger.exception("persona load failed; using the default persona")
             return persona_store.defaults()
 
-    mem, persona = await asyncio.gather(load_memory(), load_persona())
-    receptionist = Receptionist(user_id, session_id, mem, persona)
+    async def load_reminded() -> meetings.Meeting | None:
+        """The meeting announced just before this session, if it is this guest's."""
+        if user_id is None or not job.after_reminder:
+            return None
+        try:
+            get = MEETINGS.get(job.after_reminder, user_id=user_id)
+            return await asyncio.wait_for(get, MEETING_TIMEOUT_S)
+        except Exception:
+            logger.exception("announced meeting load failed; continuing without it")
+            return None
+
+    mem, persona, reminded = await asyncio.gather(load_memory(), load_persona(), load_reminded())
+    receptionist = Receptionist(user_id, session_id, mem, persona, job.robot_id, reminded)
     if user_id is None:
         await receptionist.drop_guest_tools()
 
@@ -440,7 +690,7 @@ async def entrypoint(ctx: JobContext) -> None:
             if user_id is None:
                 return  # anonymous: nothing was queued
             if receptionist.forget_pending:
-                await MEMORY.forget(user_id)
+                await forget_everything(user_id)
                 return
             if receptionist.forgotten:
                 return

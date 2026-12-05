@@ -30,10 +30,15 @@ services:
       USER_CODES_FILE: /data/user_codes.json
       CODE_MAX_FAILURES: ${CODE_MAX_FAILURES:-5}
       CODE_LOCKOUT_S: ${CODE_LOCKOUT_S:-300}
+      # Meeting reminders (step 9): reads and marks the meeting table the agent writes.
+      MEMORY_PG_DSN: postgresql://${POSTGRES_USER:-receptionist}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-receptionist}
     volumes:
       - token-data:/data
     ports:
       - "8000:8000"
+    depends_on:
+      agent-migrate:
+        condition: service_completed_successfully
     restart: unless-stopped
 
   # Long-term guest memory (agent/memory_pg). Bound to localhost: it holds guest data.

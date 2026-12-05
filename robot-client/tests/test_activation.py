@@ -25,6 +25,9 @@ class FakeRobot:
         self.session_gate: asyncio.Event | None = None
         self.token_error: Exception | None = None
         self.session_error: Exception | None = None
+        self.speech: bool = False  # after a reminder: does someone answer?
+        self.listened: list[float] = []
+        self.identified_after: list[str | None] = []
 
     def enter(self, state):
         self.entered.append(state)
@@ -32,7 +35,12 @@ class FakeRobot:
     def play(self, sound):
         self.sounds.append(sound)
 
-    async def identify(self):
+    async def wait_for_speech(self, timeout):
+        self.listened.append(timeout)
+        return self.speech
+
+    async def identify(self, after_reminder=None):
+        self.identified_after.append(after_reminder)
         if self.identify_gate:
             await self.identify_gate.wait()
         if isinstance(self.identify_result, Exception):
@@ -225,21 +233,70 @@ async def test_session_error_still_returns_to_idle(setup):
     assert ctl.on_wake()  # and the robot can be woken again
 
 
-# --- reminders (step 9 hook) -----------------------------------------------------------------
+# --- reminders (step 9) ----------------------------------------------------------------------
+
+MEETING = {"url": "wss://x", "token": "meeting", "room": "r3"}
 
 
-async def test_reminder_from_idle_skips_identifying(setup):
+async def reminder_grant():
+    return MEETING
+
+
+async def test_reminder_nobody_answers(setup):
+    robot, ctl = setup
+    assert ctl.request_reminder(reminder_grant, "m-1")
+    await back_to_idle(ctl)
+    # No identification before the announcement, then straight to IDENTIFYING (no COOLDOWN).
+    assert ctl.transitions == [(I, C), (C, S), (S, ID), (ID, CD), (CD, I)]
+    assert robot.sessions == [MEETING]
+    assert robot.listened == [FAST.listen_window_s]
+    assert robot.identified_after == []  # nobody spoke: no identify()
+    assert "wake" not in robot.sounds and robot.sounds[-1] == "sleep"
+
+
+async def test_reminder_answered_goes_to_identify_without_wake_word(setup):
+    robot, ctl = setup
+    robot.speech = True
+    assert ctl.request_reminder(reminder_grant, "m-1")
+    await back_to_idle(ctl)
+    assert ctl.transitions == [(I, C), (C, S), (S, ID), (ID, C), (C, S), (S, CD), (CD, I)]
+    assert robot.sessions == [MEETING, GRANT]  # the announcement, then the guest's own session
+    assert robot.identified_after == ["m-1"]  # the token server decides if it is their meeting
+
+
+async def test_reminder_answered_by_anonymous(setup):
+    robot, ctl = setup
+    robot.speech = True
+    robot.identify_result = None
+    ctl.request_reminder(reminder_grant, "m-1")
+    await back_to_idle(ctl)
+    assert robot.sessions == [MEETING, ANON]
+    assert robot.tokens == [None]
+
+
+async def test_reminder_no_longer_pending_is_dropped_quietly(setup):
     robot, ctl = setup
 
-    async def reminder_grant():
-        return {"url": "wss://x", "token": "meeting", "room": "r3"}
+    async def gone():
+        return None  # 409
 
-    assert ctl.request_reminder(reminder_grant)
+    assert ctl.request_reminder(gone, "m-1")
     await back_to_idle(ctl)
-    assert ID not in robot.entered
-    assert ctl.transitions[0] == (I, C)
-    assert robot.sessions[0]["token"] == "meeting"
-    assert "wake" not in robot.sounds
+    assert robot.sessions == [] and robot.listened == []
+    assert "error" not in robot.sounds
+    assert ctl.transitions == [(I, C), (C, CD), (CD, I)]
+
+
+async def test_announcement_room_left_after_announce_max_s():
+    robot = FakeRobot()
+    robot.session_gate = asyncio.Event()  # the agent never closes the room
+    ctl = Controller(robot, Timing(identify_timeout_s=0.2, cooldown_s=0.01, announce_max_s=0.1))
+    task = asyncio.create_task(ctl.run())
+    await asyncio.sleep(0)
+    ctl.request_reminder(reminder_grant, "m-1")
+    await back_to_idle(ctl)
+    assert (S, ID) in ctl.transitions  # still listens for an answer
+    task.cancel()
 
 
 async def test_reminder_refused_outside_idle(setup):
@@ -255,3 +312,19 @@ async def test_reminder_refused_outside_idle(setup):
     robot.session_gate.set()
     await back_to_idle(ctl)
     assert len(robot.sessions) == 1
+
+
+async def test_wake_ignored_while_listening_after_a_reminder(setup):
+    robot, ctl = setup
+    gate = asyncio.Event()
+
+    async def slow_listen(timeout):
+        await gate.wait()
+        return False
+
+    robot.wait_for_speech = slow_listen
+    ctl.request_reminder(reminder_grant, "m-1")
+    await until(ctl, ID)
+    assert not ctl.on_wake()
+    gate.set()
+    await back_to_idle(ctl)

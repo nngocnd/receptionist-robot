@@ -10,7 +10,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
  
 ## Commands
  
-All four components read the single `.env` in the repo root. Use the venv at `.venv` (Windows: `.venv\Scripts\python.exe`). Tests exist in `agent/tests/` (the Postgres memory, see `memory_pg/` below, the persona and anonymous sessions) and `robot-client/tests/` (state machine, identify, wake word rule); there is no linter config.
+All four components read the single `.env` in the repo root. Use the venv at `.venv` (Windows: `.venv\Scripts\python.exe`). Tests exist in `agent/tests/` (the Postgres memory, see `memory_pg/` below, the persona, anonymous sessions, meetings), `token-server/tests/` (reminder endpoints) and `robot-client/tests/` (state machine, identify, wake word rule, scheduler); there is no linter config.
  
 ```bash
 pip install -r agent/requirements.txt -r mcp-guest/requirements.txt -r token-server/requirements.txt -r robot-client/requirements.txt
@@ -41,13 +41,15 @@ robot-client ──POST /token (ID code)──► token-server ──dispatch(ag
 ```
  
 - **robot-client/**: a thin client.
-  - `activation.py`: the state machine IDLE → IDENTIFYING → CONNECTING → IN_SESSION → COOLDOWN → IDLE, driving `RobotIO` in `client.py`. Only IDLE accepts a wake or a reminder (step 9: `request_reminder`).
+  - `activation.py`: the state machine IDLE → IDENTIFYING → CONNECTING → IN_SESSION → COOLDOWN → IDLE, driving `RobotIO` in `client.py`. Only IDLE accepts a wake or a reminder (step 9: `request_reminder`). A reminder goes IDLE → CONNECTING → IN_SESSION (announcement) → IDENTIFYING (listen window, `presence.py`).
+  - `schedule.py`: polls `GET /schedule/due` every `SCHEDULE_POLL_S` and hands the earliest due meeting to the controller when it is IDLE.
   - `wakeword.py`: openWakeWord `hey_jarvis` on the raw mic (`WAKEWORD_AUDIO_SOURCE=raw|apm`), 80 ms frames at 16 kHz; a wake = score ≥ `WAKEWORD_THRESHOLD` for `WAKEWORD_PATIENCE` frames. Model missing → key press. Eval: `robot-client/evals/wakeword/`.
   - `identify.py`: the identification slot. The ID code is typed (`console_keys.py`, cancellable); 2 wrong codes, Esc or the 20 s timeout → anonymous session. It returns the token-server grant: the client never learns or sends a `user_id`.
   - `audio_io.py` opens the mic once for the whole run: the tap feeds the wake word (IDLE) or identify, the WebRTC APM output feeds LiveKit only in a session. Reopened every 5 s if the device fails. It publishes the camera (`camera.py`) in a session.
 - **token-server/**: FastAPI `POST /token` with `{"identity", "code"}`.
   - No `code` (null) → anonymous session, `user_id` null. Otherwise it maps the ID code to a `user_id` (`user_codes.py`, file `USER_CODES_FILE` of SHA-256 → user id, reread on change; `new_user_code.py` adds a guest). A wrong code is 403; `CODE_MAX_FAILURES` wrong codes per robot within `CODE_LOCKOUT_S` give 429 (`attempts.py`, in memory, one worker).
-  - Creates a fresh room per conversation and dispatches the agent with JSON metadata `{"user_id", "trigger", "meeting_id"}`.
+  - Creates a fresh room per conversation and dispatches the agent with JSON metadata `{"user_id", "trigger", "meeting_id", "robot_id", "after_reminder"}`.
+  - Step 9 (`schedule.py`): `GET /schedule/due` and `POST /session/reminder` (409 once reminded) on the `meeting` table. `after_reminder` reaches the agent only if the meeting is that guest's.
   - Robots authenticate with `x-robot-key`. `ROBOT_KEYS` stores only hashes; `new_robot_key.py` creates a key.
 - **mcp-guest/**: the building-specific tools, served over MCP.
   - `search_knowledge_base`: `kb_data/*.md`. Each `## ` section is one chunk, matched ignoring Vietnamese diacritics.
@@ -55,7 +57,8 @@ robot-client ──POST /token (ID code)──► token-server ──dispatch(ag
 - **agent/**: everything the AI does.
   - **`agent.py`**: `build_realtime_model()` chooses the speech-to-speech model by `REALTIME_PROVIDER`: `openai`, `azure`, `gemini` or `vertex`.
     - Video (1 frame/s) is only on Gemini/Vertex. OpenAI and Azure keep every frame as a conversation item, so they stay audio-only.
-    - The tools on `Receptionist` are the ones that need the job context or a guest id the model must not choose: `end_conversation`, `forget_guest`, `propose_persona_change`, `confirm_persona_change`.
+    - The tools on `Receptionist` are the ones that need the job context or a guest id the model must not choose: `end_conversation`, `forget_guest`, `propose_persona_change`, `confirm_persona_change`, and the meeting tools (`propose_meeting`, `confirm_meeting`, `list_my_meetings`, `cancel_meeting`; `meetings.py`).
+    - `trigger == "schedule"` runs `run_announcement()` instead: the `Announcer` agent (no tools, no memory, audio input off) speaks the reminder, then the room is deleted.
     - A tool must return text: a tool returning None gets no reply, and the robot goes silent.
     - `parse_job_metadata()` reads the dispatch metadata once into `JobInfo`. Empty metadata (console mode) uses `MEMORY_USER_ID`; malformed metadata deletes the room. The model never sees these values.
     - `user_id` null = anonymous session: no memory load or write, no consent question, and the `GUEST_TOOLS` (forget, consent, persona change) are removed before the session starts.
@@ -93,7 +96,7 @@ Work in this order. Finish and test a step before starting the next; do not buil
 | 6 | Long-term memory on Postgres | Done: unit tests and eval pass, manual test on the robot passed (consent, facts, update). Mem0 and Qdrant removed. Not yet tried on the robot: two guests, Postgres down, `forget_guest` |
 | 7 | Rename robot (persona memory) | Done in code: `name` is a persona field, unit tests pass (`tests/test_persona.py`). Not yet tried on the robot: rename by voice, then a second session |
 | 8 | Wake word "hey jarvis" + identification slot | Done in code: unit tests pass (`robot-client/tests/`, `agent/tests/test_anonymous.py`). To do on the robot: record the eval set, run `evals/wakeword/run_eval.py`, choose the threshold and the tap point, then the manual test (`docs/step8-wakeword.md`) |
-| 9 | Meeting setup + scheduled wake-up | To do |
+| 9 | Meeting setup + scheduled wake-up | Done in code: unit tests pass (`agent/tests/test_meetings.py`, `token-server/tests/`, `robot-client/tests/test_schedule.py`; the Postgres ones need `MEMORY_TEST_PG_DSN`). To do: apply migration `002_meeting`, the manual test in `docs/step9-schedule.md` |
 | 10 | Voice ID (ReDimNet2) | Later |
 | 11 | Camera for OpenAI/Azure | Later |
  
@@ -145,6 +148,8 @@ Design and how-to: `docs/step8-wakeword.md`.
 - Decided (2026-12-05): pre-trained `hey_jarvis` (no custom "Hey Dyno" model yet); the ID code is typed; the robot is a laptop, so feedback is sound only; the detector gets the raw mic by default, and the eval decides raw vs. APM.
  
 ### Step 9: meeting setup + scheduled wake-up
+
+Design and how-to: `docs/step9-schedule.md`. It supersedes the first bullet below: the tools live on `Receptionist` (`agent/meetings.py`), not in mcp-guest, because the meeting belongs to the metadata `user_id`.
  
 - mcp-guest: tools `create_meeting`, `list_meetings`, `cancel_meeting`, writing to a `Schedule` table in Postgres. Store times with a time zone (Asia/Ho_Chi_Minh).
 - The scheduler runs on robot-client, but the client never reads the database. It polls a token-server endpoint (for example `GET /schedule/due`, authenticated with `x-robot-key`).
@@ -152,6 +157,7 @@ Design and how-to: `docs/step8-wakeword.md`.
 - The client keeps a state: `idle` or `in_session`. If a reminder comes due during a session, it waits until the room closes, then starts the reminder session.
 - The reminder session is dispatched with `trigger: "schedule"` and the `meeting_id`. The agent speaks first and announces the meeting.
 - Out of scope: if nobody is near the robot, the reminder is missed. No retry, no delivery confirmation.
+- Built (2026-12-05): the reminder session is an announcement with `user_id` null and no audio input; whoever answers within the listen window is identified and gets a normal session. Table `meeting` (`agent/migrations/002_meeting.sql`) adds `guest_name` (the reminder says it). Token-server reads the same Postgres (`MEMORY_PG_DSN`); unset, reminders are off. `forget_guest` deletes all the guest's meetings.
  
 ### Step 10: Voice ID (ReDimNet2)
  

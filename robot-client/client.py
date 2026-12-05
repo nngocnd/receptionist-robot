@@ -23,6 +23,8 @@ from activation import Controller, Grant, State, Timing, TokenServerUnreachable
 from audio_io import CHANNELS, SAMPLE_RATE, TAP_RAW, DuplexAudio
 from camera import Camera
 from identify import IDENTIFIERS, CODE_MAX, CodeRefused, IdentifyContext, MicRecorder
+from presence import SpeechGate
+from schedule import DueMeeting, Scheduler
 from sounds import load_sounds
 
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")  # project-root .env
@@ -61,6 +63,12 @@ IDENTIFY_MODE = os.getenv("IDENTIFY_MODE", "code")  # code | none (always anonym
 IDENTIFY_TIMEOUT_S = float(os.getenv("IDENTIFY_TIMEOUT_S", "20"))
 IDENTIFY_CODE_TRIES = int(os.getenv("IDENTIFY_CODE_TRIES", "2"))
 MIC_RETRY_S = 5.0
+
+# Roadmap step 9: meeting reminders (docs/step9-schedule.md)
+SCHEDULE_POLL_S = float(os.getenv("SCHEDULE_POLL_S", "30"))  # 0 turns reminders off
+REMINDER_LISTEN_WINDOW_S = float(os.getenv("REMINDER_LISTEN_WINDOW_S", "30"))
+REMINDER_MAX_S = float(os.getenv("REMINDER_MAX_S", "60"))  # announcement room left after this
+REMINDER_SPEECH_DBFS = float(os.getenv("REMINDER_SPEECH_DBFS", "-35"))  # louder = someone spoke
 
 
 def _device(value: str | None) -> int | str | None:
@@ -110,6 +118,7 @@ class RobotIO:
         self._recorder = MicRecorder()
         self._state = State.IDLE
         self._source: rtc.AudioSource | None = None  # the current session's mic track
+        self._listener: SpeechGate | None = None  # after a reminder: did someone answer?
         self._key_task: asyncio.Task | None = None
         self.on_wake: Callable[[], object] = lambda: None  # set to Controller.on_wake
 
@@ -128,14 +137,15 @@ class RobotIO:
                 self._key_task = asyncio.create_task(self._wait_key())
 
     def _route(self) -> None:
-        """IDLE: mic to the wake word only. IDENTIFYING: to identify(). Session: to LiveKit."""
+        """IDLE: mic to the wake word only. IDENTIFYING: to identify(), or to the speech gate in
+        the listen window after a reminder. Session: to LiveKit."""
         if not self.audio:
             return
         tap = None
         if self._state is State.IDLE and self.detector:
             tap = self.detector.feed
         elif self._state is State.IDENTIFYING:
-            tap = self._recorder.feed
+            tap = self._listener.feed if self._listener else self._recorder.feed
         self.audio.set_tap(tap)
         self.audio.set_source(self._source if self._state is State.IN_SESSION else None)
 
@@ -183,12 +193,30 @@ class RobotIO:
         if self.detector:
             self.detector.reset()
 
+    async def wait_for_speech(self, timeout: float) -> bool:
+        """After a reminder: someone speaks, or presses Enter, within `timeout` seconds."""
+        gate = SpeechGate(self._loop, REMINDER_SPEECH_DBFS)
+        self._listener = gate
+        self._route()
+        key = asyncio.create_task(console_keys.wait_for_enter(
+            f"\n[reminder] speak (or press Enter) within {timeout:.0f} s to talk with the robot"
+        ))
+        heard = asyncio.create_task(gate.wait(timeout))
+        try:
+            done, _ = await asyncio.wait({key, heard}, return_when=asyncio.FIRST_COMPLETED)
+            return key in done or heard.result()
+        finally:
+            for t in (key, heard):
+                t.cancel()
+            self._listener = None
+            self._route()
+
     # --- identification and token ------------------------------------------------------------
 
-    async def identify(self) -> Grant | None:
+    async def identify(self, after_reminder: str | None = None) -> Grant | None:
         ctx = IdentifyContext(
             play=self.play,
-            fetch_token=self.fetch_token,
+            fetch_token=lambda code: self.fetch_token(code, after_reminder),
             read_code=lambda prompt: console_keys.read_line(prompt, allowed="0123456789", max_len=CODE_MAX),
             recorder=self._recorder,
             max_tries=IDENTIFY_CODE_TRIES,
@@ -198,12 +226,12 @@ class RobotIO:
         finally:
             self._recorder.take()  # nothing heard while identifying is kept
 
-    async def fetch_token(self, code: str | None) -> Grant:
+    async def fetch_token(self, code: str | None, after_reminder: str | None = None) -> Grant:
         try:
             async with httpx.AsyncClient(timeout=10) as client:
                 resp = await client.post(
                     f"{TOKEN_SERVER_URL}/token",
-                    json={"identity": ROBOT_ID, "code": code},
+                    json={"identity": ROBOT_ID, "code": code, "after_reminder": after_reminder},
                     headers={"x-robot-key": ROBOT_KEY},
                 )
         except httpx.TransportError as e:
@@ -215,6 +243,38 @@ class RobotIO:
         if resp.status_code == 429:
             wait = resp.headers.get("Retry-After", "?")
             raise CodeRefused(f"too many wrong codes, try again in {wait} s", locked=True)
+        if resp.status_code >= 500:
+            raise TokenServerUnreachable(f"token server error {resp.status_code}")
+        resp.raise_for_status()
+        return resp.json()
+
+    # --- meeting reminders (step 9) ----------------------------------------------------------
+
+    async def fetch_due(self) -> list[dict]:
+        async with httpx.AsyncClient(timeout=10) as client:
+            resp = await client.get(
+                f"{TOKEN_SERVER_URL}/schedule/due",
+                params={"identity": ROBOT_ID},
+                headers={"x-robot-key": ROBOT_KEY},
+            )
+        resp.raise_for_status()
+        return resp.json()
+
+    async def fetch_reminder(self, meeting_id: str) -> Grant | None:
+        """The announcement session's grant; None if the meeting is no longer pending (409)."""
+        print("\n[reminder] Nhắc lịch họp / Meeting reminder")
+        try:
+            async with httpx.AsyncClient(timeout=10) as client:
+                resp = await client.post(
+                    f"{TOKEN_SERVER_URL}/session/reminder",
+                    json={"identity": ROBOT_ID, "meeting_id": meeting_id},
+                    headers={"x-robot-key": ROBOT_KEY},
+                )
+        except httpx.TransportError as e:
+            raise TokenServerUnreachable(str(e)) from e
+        if resp.status_code == 409:
+            log.info("meeting %s is no longer pending; no reminder", meeting_id)
+            return None
         if resp.status_code >= 500:
             raise TokenServerUnreachable(f"token server error {resp.status_code}")
         resp.raise_for_status()
@@ -317,15 +377,29 @@ async def main() -> None:
     controller: Controller | None = None
     detector = load_detector(loop, lambda score: controller and controller.on_wake(score))
     robot = RobotIO(loop, detector, IDENTIFIERS[IDENTIFY_MODE])
-    controller = Controller(robot, Timing(IDENTIFY_TIMEOUT_S, WAKEWORD_COOLDOWN_S))
+    controller = Controller(
+        robot,
+        Timing(IDENTIFY_TIMEOUT_S, WAKEWORD_COOLDOWN_S, REMINDER_LISTEN_WINDOW_S, REMINDER_MAX_S),
+    )
     robot.on_wake = controller.on_wake
     if detector:
         detector.start()
     mic = asyncio.create_task(robot.keep_mic_open())
+
+    def start_reminder(m: DueMeeting) -> bool:
+        return controller.request_reminder(lambda: robot.fetch_reminder(m.meeting_id), m.meeting_id)
+
+    tasks = [mic]
+    if SCHEDULE_POLL_S > 0:
+        scheduler = Scheduler(robot.fetch_due, start_reminder, poll_s=SCHEDULE_POLL_S)
+        tasks.append(asyncio.create_task(scheduler.run()))
+    else:
+        log.info("meeting reminders off (SCHEDULE_POLL_S=0)")
     try:
         await controller.run()
     finally:
-        mic.cancel()
+        for t in tasks:
+            t.cancel()
         if detector:
             detector.stop()
         if robot.audio:
