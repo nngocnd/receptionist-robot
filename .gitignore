@@ -11,3 +11,8 @@ agent/*.db-shm
 agent/*.db-wal
 
 logs/
+
+# step 8: wake word audio, local only
+robot-client/wakeword_debug/
+robot-client/evals/wakeword/data/
+robot-client/evals/wakeword/out/

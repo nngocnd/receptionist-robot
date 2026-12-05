@@ -78,13 +78,14 @@ To deploy the agent to LiveKit Cloud, run `lk agent create` from `agent/`, then 
 - **Camera:** `CAMERA_DEVICE` takes an index, a path or a stream URL, and an empty value turns the camera off. Raise `CAMERA_WIDTH` and `CAMERA_HEIGHT` if the model can't read small text. A "Robot camera" window shows the picture during a conversation; closing it doesn't stop the camera. Set `CAMERA_PREVIEW=0` on a robot without a screen.
 - **Knowledge base:** `mcp-guest/kb_data/*.md` currently holds **sample data**, so replace it. Each `## ` section is one chunk. Matching ignores Vietnamese diacritics. When the KB grows past a few dozen pages, swap `mcp-guest/tools/kb.py` for a vector index.
 - **Echo:** if the robot interrupts itself, tune `AEC_STREAM_DELAY_MS` (the speaker-to-mic latency, usually 30–150 ms) or use a mic array with hardware AEC.
-- **Activation:** `wait_for_activation()` in `client.py` asks for the ID code in the terminal; swap the prompt for a keypad, and put the wake word before it. It returns the code, not a user id. This is the hook for the expansion features.
+- **Activation (step 8, `docs/step8-wakeword.md`):** the robot listens for "hey jarvis" (openWakeWord), then asks for the ID code in the terminal (Esc or 20 s without a code = anonymous session, no memory). Download the model once with `python client.py --download-model`; if it is missing the client falls back to pressing Enter (`ACTIVATION_MODE=key` does that on purpose). The states are in `activation.py`, the identification slot in `identify.py`: it returns the token server's grant, never a user id. On Linux, `pip install openwakeword` wants `tflite-runtime`, which has no wheel for recent Pythons: install it with `--no-deps` plus `onnxruntime scipy scikit-learn tqdm requests`. Client tests: `cd robot-client && python -m pytest`.
 
 ## Expansion hooks
 
 | Feature | Where |
 |---|---|
-| Wake word | `robot-client/client.py`: `wait_for_activation()` (e.g. openWakeWord or Porcupine) |
+| Wake word | `robot-client/wakeword.py` (openWakeWord, `WAKEWORD_MODEL` takes a custom `.onnx`) |
+| Voice ID | `robot-client/identify.py`: add an identifier to `IDENTIFIERS` (`IDENTIFY_MODE=voice`, step 10) |
 | FaceID | Recognize faces on the robot, then send the identity as participant attributes or metadata before joining |
 | FaceID memory | Recognize on the robot or the server, but the token server must still decide the user id (as it does for ID codes) |
 

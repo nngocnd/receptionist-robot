@@ -4,3 +4,4 @@ opencv-python==5.0.0.93
 numpy
 httpx
 python-dotenv
+openwakeword==0.6.0  # on Linux it pulls tflite-runtime; see docs/step8-wakeword.md

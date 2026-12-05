@@ -1,13 +1,16 @@
 """Issues LiveKit join tokens to robots and dispatches the receptionist agent.
 
 POST /token  {"identity": "robot-01", "code": "12345678"}  ->  {"url": ..., "token": ..., "room": ...}
+POST /token  {"identity": "robot-01", "code": null}        ->  same, for an anonymous session
 
 Each robot sends its own key in the x-robot-key header, checked against ROBOT_KEYS for its
 identity (see robot_keys.py). `code` is the ID code the guest typed; this server maps it to a
 user_id (see user_codes.py), so a robot can never pick who it is talking to. Wrong codes are
-limited per robot (CODE_MAX_FAILURES within CODE_LOCKOUT_S). Each call creates a fresh room
+limited per robot (CODE_MAX_FAILURES within CODE_LOCKOUT_S). No code at all (the guest gave
+none, Roadmap step 8) gives an anonymous session: "user_id" null, so the agent uses no memory.
+A wrong code is never turned into an anonymous session here: the robot decides that. Each call creates a fresh room
 name, so every conversation is its own session. The agent gets JSON job metadata:
-{"user_id": ..., "trigger": "wake_word" | "schedule", "meeting_id": null}.
+{"user_id": ... | null, "trigger": "wake_word" | "schedule", "meeting_id": null}.
 """
 
 import json
@@ -52,7 +55,23 @@ app = FastAPI(title="Technopark robot token server")
 
 class TokenRequest(BaseModel):
     identity: str = Field(default="robot-01", max_length=64)
-    code: str = Field(max_length=64)
+    code: str | None = Field(default=None, max_length=64)  # None: anonymous session
+
+
+def check_code(identity: str, code: str) -> str:
+    """The user_id for this code, or 403 (wrong) / 429 (too many wrong codes on this robot)."""
+    wait = ATTEMPTS.retry_after(identity)
+    if wait:
+        raise HTTPException(
+            status_code=429, detail="too many wrong codes", headers={"Retry-After": str(wait)}
+        )
+    user_id = USER_CODES.lookup(code)
+    if user_id is None:
+        left = ATTEMPTS.fail(identity)
+        log.warning("wrong ID code on robot %r, %d tries left", identity, left)
+        raise HTTPException(status_code=403, detail={"error": "wrong code", "tries_left": left})
+    ATTEMPTS.reset(identity)
+    return user_id
 
 
 @app.post("/token")
@@ -64,17 +83,7 @@ def token(req: TokenRequest, x_robot_key: str = Header(default="")) -> dict:
     if not robot_keys.ROBOT_ID.match(identity):
         raise HTTPException(status_code=400, detail="bad robot id")
 
-    wait = ATTEMPTS.retry_after(identity)
-    if wait:
-        raise HTTPException(
-            status_code=429, detail="too many wrong codes", headers={"Retry-After": str(wait)}
-        )
-    user_id = USER_CODES.lookup(req.code)
-    if user_id is None:
-        left = ATTEMPTS.fail(identity)
-        log.warning("wrong ID code on robot %r, %d tries left", identity, left)
-        raise HTTPException(status_code=403, detail={"error": "wrong code", "tries_left": left})
-    ATTEMPTS.reset(identity)
+    user_id = None if req.code is None else check_code(identity, req.code)
 
     # trigger "wake_word" = the guest started this session; "schedule" arrives with Roadmap step 9.
     metadata = json.dumps({"user_id": user_id, "trigger": "wake_word", "meeting_id": None})
@@ -91,7 +100,7 @@ def token(req: TokenRequest, x_robot_key: str = Header(default="")) -> dict:
         )
         .to_jwt()
     )
-    log.info("token issued robot=%s user=%s room=%s", identity, user_id, room)
+    log.info("token issued robot=%s user=%s room=%s", identity, user_id or "anonymous", room)
     return {"url": LIVEKIT_URL, "token": jwt, "room": room}
 
 

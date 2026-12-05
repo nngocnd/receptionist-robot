@@ -123,7 +123,7 @@ def build_realtime_model():
 class JobInfo:
     """Who is talking and why the session started. Set by the token server, never by the model."""
 
-    user_id: str
+    user_id: str | None  # None: anonymous session (no ID code): no memory, no persona changes
     trigger: str = "wake_word"  # "wake_word" (the guest started it) | "schedule" (Roadmap step 9)
     meeting_id: str | None = None
 
@@ -131,7 +131,7 @@ class JobInfo:
 def parse_job_metadata(raw: str) -> JobInfo:
     """Token-server dispatch metadata: {"user_id": ..., "trigger": ..., "meeting_id": ...}.
 
-    Empty metadata (console mode, the Agents playground) uses MEMORY_USER_ID. Anything else that
+    "user_id": null is an anonymous session (the guest gave no ID code, Roadmap step 8). Empty metadata (console mode, the Agents playground) uses MEMORY_USER_ID. Anything else that
     doesn't parse raises ValueError: guessing a user would mix one guest's memories into another's.
     """
     if not raw:
@@ -143,7 +143,7 @@ def parse_job_metadata(raw: str) -> JobInfo:
     if not isinstance(data, dict):
         raise ValueError("job metadata is not a JSON object")
     user_id, trigger, meeting_id = data.get("user_id"), data.get("trigger"), data.get("meeting_id")
-    if not isinstance(user_id, str) or not USER_ID.match(user_id):
+    if user_id is not None and (not isinstance(user_id, str) or not USER_ID.match(user_id)):
         raise ValueError(f"bad user_id in job metadata: {user_id!r}")
     if trigger not in ("wake_word", "schedule"):
         raise ValueError(f"bad trigger in job metadata: {trigger!r}")
@@ -163,15 +163,25 @@ async def hang_up() -> None:
             raise
 
 
+# Tools that store something for the guest: an anonymous session has no one to attach it to.
+GUEST_TOOLS = frozenset(
+    {"forget_guest", "record_memory_consent", "propose_persona_change", "confirm_persona_change"}
+)
+NOT_IDENTIFIED = (
+    "This guest has no ID code, so nothing can be stored or kept for next time. Tell the guest "
+    "briefly; they can enter their ID code when they start their next conversation."
+)
+
+
+def tool_name(tool) -> str:
+    info = getattr(tool, "info", None)
+    return getattr(info, "name", "")
+
+
 class Receptionist(Agent):
     def __init__(
-        self, user_id: str, session_id: str, mem: MemoryContext, persona: dict[str, str]
+        self, user_id: str | None, session_id: str, mem: MemoryContext, persona: dict[str, str]
     ) -> None:
-        super().__init__(
-            instructions=build_instructions(
-                mem.notes, persona, vision=VIDEO_ENABLED, consent=mem.consent
-            )
-        )
         self.user_id = user_id
         self.session_id = session_id
         # Kept to rebuild the instructions when the persona or the consent changes.
@@ -181,14 +191,29 @@ class Receptionist(Agent):
         self.pending: dict[str, str] | None = None  # proposed persona change, not saved yet
         self.forgotten = False  # forget_guest ran: nothing of this session is stored
         self.forget_pending = False  # it failed: retry at shutdown
+        super().__init__(instructions=self._build_instructions())
+
+    @property
+    def identified(self) -> bool:
+        return self.user_id is not None
+
+    def _build_instructions(self) -> str:
+        return build_instructions(
+            self.notes,
+            self.persona,
+            vision=VIDEO_ENABLED,
+            consent=self.consent,
+            identified=self.identified,
+        )
+
+    async def drop_guest_tools(self) -> None:
+        """Anonymous session: remove the tools that store something for the guest. Call it
+        before session.start(), so the model never sees them."""
+        await self.update_tools([t for t in self.tools if tool_name(t) not in GUEST_TOOLS])
 
     async def _refresh_instructions(self) -> None:
         try:
-            await self.update_instructions(
-                build_instructions(
-                    self.notes, self.persona, vision=VIDEO_ENABLED, consent=self.consent
-                )
-            )
+            await self.update_instructions(self._build_instructions())
         except Exception:
             # The model still has the change in the conversation, so it can follow it.
             logger.exception("instructions update failed user=%s", self.user_id)
@@ -203,6 +228,8 @@ class Receptionist(Agent):
     @function_tool
     async def forget_guest(self, context: RunContext) -> str:
         """Erase everything remembered about this guest, at their explicit request."""
+        if not self.identified:
+            return NOT_IDENTIFIED
         self.forgotten = True
         self.notes = ""
         try:
@@ -226,6 +253,8 @@ class Receptionist(Agent):
         Args:
             agreed: True only if the guest clearly said yes.
         """
+        if not self.identified:
+            return NOT_IDENTIFIED
         if self.forgotten:
             return "The guest asked to be forgotten in this conversation. Nothing is stored."
         if self.consent == "unavailable":
@@ -258,6 +287,8 @@ class Receptionist(Agent):
                 a Vietnamese reader would say it aloud, e.g. "Đai-nô" for "Dyno". Leave it empty
                 if the name is read as it is written.
         """
+        if not self.identified:
+            return NOT_IDENTIFIED
         if err := validate(field, value):
             return err
         changes = {field: normalize(value)}
@@ -277,6 +308,8 @@ class Receptionist(Agent):
     @function_tool
     async def confirm_persona_change(self, context: RunContext) -> str:
         """Save the change just proposed. Call it only after the guest clearly agreed."""
+        if not self.identified:
+            return NOT_IDENTIFIED
         if not self.pending:
             return "Nothing has been proposed. Call propose_persona_change first."
         changes = self.pending
@@ -332,6 +365,8 @@ async def entrypoint(ctx: JobContext) -> None:
     session_id = ctx.room.name
 
     async def load_memory() -> MemoryContext:
+        if user_id is None:
+            return MemoryContext()  # anonymous: nothing to load, consent "unavailable"
         try:
             mem = await MEMORY.load(user_id)
         except Exception:  # load() shouldn't raise; a bug in it must not cost the session
@@ -344,6 +379,8 @@ async def entrypoint(ctx: JobContext) -> None:
         return mem
 
     async def load_persona() -> dict[str, str]:
+        if user_id is None:
+            return persona_store.defaults()
         try:
             load = asyncio.to_thread(lambda: persona_store.store().get(user_id))
             return await asyncio.wait_for(load, timeout=5)
@@ -353,6 +390,8 @@ async def entrypoint(ctx: JobContext) -> None:
 
     mem, persona = await asyncio.gather(load_memory(), load_persona())
     receptionist = Receptionist(user_id, session_id, mem, persona)
+    if user_id is None:
+        await receptionist.drop_guest_tools()
 
     session = AgentSession(
         llm=build_realtime_model(),
@@ -388,7 +427,7 @@ async def entrypoint(ctx: JobContext) -> None:
     @session.on("conversation_item_added")
     def _on_item(ev: ConversationItemAddedEvent) -> None:
         item = ev.item
-        if receptionist.forgotten or getattr(item, "type", None) != "message":
+        if user_id is None or receptionist.forgotten or getattr(item, "type", None) != "message":
             return
         try:
             MEMORY.enqueue(user_id, session_id, item.role, item.text_content or "")
@@ -398,6 +437,8 @@ async def entrypoint(ctx: JobContext) -> None:
     # Runs after the room is gone, so a slow LLM never delays the conversation.
     async def _flush_memory() -> None:
         try:
+            if user_id is None:
+                return  # anonymous: nothing was queued
             if receptionist.forget_pending:
                 await MEMORY.forget(user_id)
                 return

@@ -1,14 +1,16 @@
 """Technopark receptionist robot client.
 
-Idle -> activation (the guest types their ID code; the wake word comes before it later) ->
-token server maps the code to a guest and returns a token -> join LiveKit room -> stream mic,
-publish the camera, play agent audio -> room closes (goodbye / idle timeout) -> back to idle.
+Idle (listening for "hey jarvis") -> identify the guest (ID code, typed) -> token server maps the
+code to a guest and returns a token (no code: an anonymous session) -> join a LiveKit room ->
+stream mic, publish the camera, play agent audio -> room closes (goodbye / idle timeout) ->
+cooldown -> idle. The states are in activation.py, the identification slot in identify.py
+(docs/step8-wakeword.md).
 """
 
 import asyncio
-import getpass
 import logging
 import os
+from collections.abc import Callable
 from pathlib import Path
 import sys
 
@@ -16,12 +18,21 @@ import httpx
 from dotenv import load_dotenv
 from livekit import rtc
 
-from audio_io import CHANNELS, SAMPLE_RATE, DuplexAudio
+import console_keys
+from activation import Controller, Grant, State, Timing, TokenServerUnreachable
+from audio_io import CHANNELS, SAMPLE_RATE, TAP_RAW, DuplexAudio
 from camera import Camera
+from identify import IDENTIFIERS, CODE_MAX, CodeRefused, IdentifyContext, MicRecorder
+from sounds import load_sounds
 
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")  # project-root .env
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 log = logging.getLogger("robot")
+
+
+def _bool(name: str, default: bool) -> bool:
+    return os.getenv(name, "1" if default else "0").strip().lower() in ("1", "true", "yes", "on")
+
 
 TOKEN_SERVER_URL = os.getenv("TOKEN_SERVER_URL", "http://localhost:8000")
 ROBOT_ID = os.getenv("ROBOT_ID", "robot-01")
@@ -36,47 +47,24 @@ CAMERA_FPS = float(os.getenv("CAMERA_FPS", "5"))
 CAMERA_PREVIEW = os.getenv("CAMERA_PREVIEW", "1") != "0"  # show what the camera sees in a window
 CAMERA_MAX_BITRATE = 1_000_000  # enough for the model to read a badge or a sheet of paper
 
-
-class CodeRefused(Exception):
-    """The token server refused the ID code: wrong (403) or too many wrong tries (429)."""
+# Roadmap step 8: wake word + identification (docs/step8-wakeword.md)
+ACTIVATION_MODE = os.getenv("ACTIVATION_MODE", "wakeword")  # wakeword | key (Enter, for development)
+WAKEWORD_MODEL = os.getenv("WAKEWORD_MODEL", "hey_jarvis")  # pre-trained name or an .onnx path
+WAKEWORD_THRESHOLD = float(os.getenv("WAKEWORD_THRESHOLD", "0.5"))
+WAKEWORD_PATIENCE = int(os.getenv("WAKEWORD_PATIENCE", "2"))
+WAKEWORD_COOLDOWN_S = float(os.getenv("WAKEWORD_COOLDOWN_S", "1.5"))
+WAKEWORD_AUDIO_SOURCE = os.getenv("WAKEWORD_AUDIO_SOURCE", TAP_RAW)  # raw | apm: see the doc
+WAKEWORD_SPEEX_NS = _bool("WAKEWORD_SPEEX_NS", False)  # openWakeWord's own noise suppression
+WAKEWORD_VAD_THRESHOLD = float(os.getenv("WAKEWORD_VAD_THRESHOLD", "0"))  # 0 = its VAD off
+WAKEWORD_DEBUG_SAVE = _bool("WAKEWORD_DEBUG_SAVE", False)  # 3 s before each wake, local files
+IDENTIFY_MODE = os.getenv("IDENTIFY_MODE", "code")  # code | none (always anonymous); voice: step 10
+IDENTIFY_TIMEOUT_S = float(os.getenv("IDENTIFY_TIMEOUT_S", "20"))
+IDENTIFY_CODE_TRIES = int(os.getenv("IDENTIFY_CODE_TRIES", "2"))
+MIC_RETRY_S = 5.0
 
 
 def _device(value: str | None) -> int | str | None:
     return int(value) if value and value.isdigit() else value
-
-
-async def wait_for_activation() -> str:
-    """Activation: the guest types their ID code, hidden as they type. Returns the code as typed;
-    only the token server knows who it belongs to. Swap the prompt for a keypad; the wake word
-    (Roadmap step 8) goes before it."""
-    while True:
-        code = await asyncio.to_thread(getpass.getpass, "\n[idle] Enter your ID code: ")
-        if code.strip():
-            return code.strip()
-
-
-async def fetch_token(code: str) -> dict:
-    async with httpx.AsyncClient(timeout=10) as client:
-        resp = await client.post(
-            f"{TOKEN_SERVER_URL}/token",
-            json={"identity": ROBOT_ID, "code": code},
-            headers={"x-robot-key": ROBOT_KEY},
-        )
-        if resp.status_code == 403:
-            left = resp.json().get("detail", {}).get("tries_left")
-            raise CodeRefused(f"wrong code ({left} tries left)" if left is not None else "wrong code")
-        if resp.status_code == 429:
-            wait = resp.headers.get("Retry-After", "?")
-            raise CodeRefused(f"too many wrong codes, try again in {wait} s")
-        resp.raise_for_status()
-        return resp.json()
-
-
-async def play_track(track: rtc.Track, audio: DuplexAudio) -> None:
-    stream = rtc.AudioStream(track, sample_rate=SAMPLE_RATE, num_channels=CHANNELS)
-    async for event in stream:
-        audio.playback.write(bytes(event.frame.data))
-    await stream.aclose()
 
 
 async def publish_camera(room: rtc.Room) -> Camera | None:
@@ -110,76 +98,238 @@ async def publish_camera(room: rtc.Room) -> Camera | None:
     return camera
 
 
-async def run_session(info: dict) -> None:
-    loop = asyncio.get_running_loop()
-    room = rtc.Room(loop=loop)
-    done = asyncio.Event()
-    play_tasks: set[asyncio.Task] = set()
-    camera: Camera | None = None
+class RobotIO:
+    """The robot's hardware and network, driven by activation.Controller."""
 
-    source = rtc.AudioSource(SAMPLE_RATE, CHANNELS)
-    audio = DuplexAudio(
-        loop, source, _device(INPUT_DEVICE), _device(OUTPUT_DEVICE), AEC_DELAY_MS
-    )
+    def __init__(self, loop: asyncio.AbstractEventLoop, detector, identify) -> None:
+        self._loop = loop
+        self.audio: DuplexAudio | None = None  # opened and reopened by keep_mic_open()
+        self.detector = detector  # None: key press instead of the wake word
+        self._identify = identify
+        self._sounds = load_sounds()
+        self._recorder = MicRecorder()
+        self._state = State.IDLE
+        self._source: rtc.AudioSource | None = None  # the current session's mic track
+        self._key_task: asyncio.Task | None = None
+        self.on_wake: Callable[[], object] = lambda: None  # set to Controller.on_wake
 
-    @room.on("track_subscribed")
-    def _on_track(track: rtc.Track, _pub, participant: rtc.RemoteParticipant) -> None:
-        if track.kind == rtc.TrackKind.KIND_AUDIO:
-            log.info("playing audio from %s", participant.identity)
-            task = asyncio.create_task(play_track(track, audio))
-            play_tasks.add(task)
-            task.add_done_callback(play_tasks.discard)
+    # --- mic routing -------------------------------------------------------------------------
 
-    @room.on("participant_disconnected")
-    def _on_left(participant: rtc.RemoteParticipant) -> None:
-        if participant.kind == rtc.ParticipantKind.PARTICIPANT_KIND_AGENT:
-            log.info("agent left")
+    def enter(self, state: State) -> None:
+        self._state = state
+        self._route()
+        if self._key_task:
+            self._key_task.cancel()
+            self._key_task = None
+        if state is State.IDLE:
+            if self.detector:
+                print('\n[idle] say "hey jarvis"')
+            else:
+                self._key_task = asyncio.create_task(self._wait_key())
+
+    def _route(self) -> None:
+        """IDLE: mic to the wake word only. IDENTIFYING: to identify(). Session: to LiveKit."""
+        if not self.audio:
+            return
+        tap = None
+        if self._state is State.IDLE and self.detector:
+            tap = self.detector.feed
+        elif self._state is State.IDENTIFYING:
+            tap = self._recorder.feed
+        self.audio.set_tap(tap)
+        self.audio.set_source(self._source if self._state is State.IN_SESSION else None)
+
+    async def _wait_key(self) -> None:
+        await console_keys.wait_for_enter("\n[idle] press Enter to talk")
+        self.on_wake()
+
+    async def keep_mic_open(self) -> None:
+        """Opens the mic and speaker, and reopens them every MIC_RETRY_S while they fail."""
+        while True:
+            if self.audio and self.audio.healthy:
+                await asyncio.sleep(1)
+                continue
+            if self.audio:
+                log.error("audio stream stopped (mic or speaker disconnected?); reopening")
+                self.audio.stop()
+                self.audio = None
+            try:
+                audio = DuplexAudio(
+                    self._loop, _device(INPUT_DEVICE), _device(OUTPUT_DEVICE), AEC_DELAY_MS,
+                    tap_point=WAKEWORD_AUDIO_SOURCE,
+                )
+                audio.start()
+            except Exception as e:
+                log.error("cannot open the mic/speaker (%s); retrying in %.0f s", e, MIC_RETRY_S)
+                await asyncio.sleep(MIC_RETRY_S)
+                continue
+            self.audio = audio
+            self._route()
+            log.info("mic and speaker open")
+
+    # --- feedback ----------------------------------------------------------------------------
+
+    def play(self, sound: str) -> None:
+        if self.audio and sound in self._sounds:
+            self.audio.playback.write(self._sounds[sound])
+
+    async def wait_quiet(self) -> None:
+        for _ in range(600):  # 30 s at most
+            if not self.audio or self.audio.playback.pending_s() == 0:
+                return
+            await asyncio.sleep(0.05)
+
+    def reset_detector(self) -> None:
+        if self.detector:
+            self.detector.reset()
+
+    # --- identification and token ------------------------------------------------------------
+
+    async def identify(self) -> Grant | None:
+        ctx = IdentifyContext(
+            play=self.play,
+            fetch_token=self.fetch_token,
+            read_code=lambda prompt: console_keys.read_line(prompt, allowed="0123456789", max_len=CODE_MAX),
+            recorder=self._recorder,
+            max_tries=IDENTIFY_CODE_TRIES,
+        )
+        try:
+            return await self._identify(ctx)
+        finally:
+            self._recorder.take()  # nothing heard while identifying is kept
+
+    async def fetch_token(self, code: str | None) -> Grant:
+        try:
+            async with httpx.AsyncClient(timeout=10) as client:
+                resp = await client.post(
+                    f"{TOKEN_SERVER_URL}/token",
+                    json={"identity": ROBOT_ID, "code": code},
+                    headers={"x-robot-key": ROBOT_KEY},
+                )
+        except httpx.TransportError as e:
+            raise TokenServerUnreachable(str(e)) from e
+        if resp.status_code == 403 and code is not None:
+            detail = resp.json().get("detail", {})
+            left = detail.get("tries_left") if isinstance(detail, dict) else None
+            raise CodeRefused(f"wrong code ({left} tries left)" if left is not None else "wrong code")
+        if resp.status_code == 429:
+            wait = resp.headers.get("Retry-After", "?")
+            raise CodeRefused(f"too many wrong codes, try again in {wait} s", locked=True)
+        if resp.status_code >= 500:
+            raise TokenServerUnreachable(f"token server error {resp.status_code}")
+        resp.raise_for_status()
+        return resp.json()
+
+    # --- session -----------------------------------------------------------------------------
+
+    async def run_session(self, info: Grant, joined: Callable[[], None]) -> None:
+        room = rtc.Room(loop=self._loop)
+        done = asyncio.Event()
+        play_tasks: set[asyncio.Task] = set()
+        camera: Camera | None = None
+
+        @room.on("track_subscribed")
+        def _on_track(track: rtc.Track, _pub, participant: rtc.RemoteParticipant) -> None:
+            if track.kind == rtc.TrackKind.KIND_AUDIO:
+                log.info("playing audio from %s", participant.identity)
+                task = asyncio.create_task(self._play_track(track))
+                play_tasks.add(task)
+                task.add_done_callback(play_tasks.discard)
+
+        @room.on("participant_disconnected")
+        def _on_left(participant: rtc.RemoteParticipant) -> None:
+            if participant.kind == rtc.ParticipantKind.PARTICIPANT_KIND_AGENT:
+                log.info("agent left")
+                done.set()
+
+        @room.on("disconnected")
+        def _on_disconnected(reason) -> None:
+            log.info("room disconnected: %s", reason)
             done.set()
 
-    @room.on("disconnected")
-    def _on_disconnected(reason) -> None:
-        log.info("room disconnected: %s", reason)
-        done.set()
+        try:
+            await room.connect(info["url"], info["token"])
+            log.info("joined room %s", info["room"])
+
+            self._source = rtc.AudioSource(SAMPLE_RATE, CHANNELS)
+            track = rtc.LocalAudioTrack.create_audio_track("robot-mic", self._source)
+            await room.local_participant.publish_track(
+                track, rtc.TrackPublishOptions(source=rtc.TrackSource.SOURCE_MICROPHONE)
+            )
+            joined()  # IN_SESSION: the mic now goes to the room
+            camera = await publish_camera(room)
+            await done.wait()
+            await asyncio.sleep(0.5)  # let the last words reach the playback buffer
+        finally:
+            self._source = None
+            self._route()
+            if camera:
+                await asyncio.to_thread(camera.stop)
+            for t in play_tasks:
+                t.cancel()
+            await room.disconnect()
+            log.info("session ended")
+
+    async def _play_track(self, track: rtc.Track) -> None:
+        stream = rtc.AudioStream(track, sample_rate=SAMPLE_RATE, num_channels=CHANNELS)
+        async for event in stream:
+            if self.audio:
+                self.audio.playback.write(bytes(event.frame.data))
+        await stream.aclose()
+
+
+def load_detector(loop: asyncio.AbstractEventLoop, on_wake: Callable[[float], object]):
+    """The wake word detector, or None (key press) if the model can't be loaded."""
+    if ACTIVATION_MODE == "key":
+        return None
+    if ACTIVATION_MODE != "wakeword":
+        raise SystemExit(f"ACTIVATION_MODE must be wakeword or key, not {ACTIVATION_MODE!r}")
+    from wakeword import DetectionRule, WakeWordDetector, WakeWordUnavailable, load_model
 
     try:
-        await room.connect(info["url"], info["token"])
-        log.info("joined room %s", info["room"])
-
-        track = rtc.LocalAudioTrack.create_audio_track("robot-mic", source)
-        await room.local_participant.publish_track(
-            track, rtc.TrackPublishOptions(source=rtc.TrackSource.SOURCE_MICROPHONE)
-        )
-        audio.start()
-        camera = await publish_camera(room)
-        await done.wait()
-        await asyncio.sleep(0.5)  # let the last words finish playing
-    finally:
-        if camera:
-            await asyncio.to_thread(camera.stop)
-        audio.stop()
-        for t in play_tasks:
-            t.cancel()
-        await room.disconnect()
-        log.info("session ended")
+        model = load_model(WAKEWORD_MODEL, WAKEWORD_SPEEX_NS, WAKEWORD_VAD_THRESHOLD)
+    except WakeWordUnavailable as e:
+        log.error("wake word off, falling back to the key press: %s", e)
+        return None
+    detector = WakeWordDetector(
+        model,
+        WAKEWORD_MODEL,
+        DetectionRule(WAKEWORD_THRESHOLD, WAKEWORD_PATIENCE),
+        loop,
+        on_wake,
+        debug_save=WAKEWORD_DEBUG_SAVE,
+    )
+    log.info(
+        "wake word %r: threshold %.2f, patience %d, audio %s%s",
+        WAKEWORD_MODEL, WAKEWORD_THRESHOLD, WAKEWORD_PATIENCE, WAKEWORD_AUDIO_SOURCE,
+        ", saving debug clips" if WAKEWORD_DEBUG_SAVE else "",
+    )
+    return detector
 
 
 async def main() -> None:
-    while True:
-        code = await wait_for_activation()
-        try:
-            info = await fetch_token(code)
-        except CodeRefused as e:
-            print(f"[idle] {e}")
-            continue
-        except Exception:
-            log.exception("token request failed")
-            await asyncio.sleep(2)
-            continue
-        try:
-            await run_session(info)
-        except Exception:
-            log.exception("session failed")
-            await asyncio.sleep(2)
+    if IDENTIFY_MODE not in IDENTIFIERS:
+        raise SystemExit(
+            f"IDENTIFY_MODE must be one of {', '.join(IDENTIFIERS)}, not {IDENTIFY_MODE!r}"
+            + (" (voice comes with Roadmap step 10)" if IDENTIFY_MODE == "voice" else "")
+        )
+    loop = asyncio.get_running_loop()
+    controller: Controller | None = None
+    detector = load_detector(loop, lambda score: controller and controller.on_wake(score))
+    robot = RobotIO(loop, detector, IDENTIFIERS[IDENTIFY_MODE])
+    controller = Controller(robot, Timing(IDENTIFY_TIMEOUT_S, WAKEWORD_COOLDOWN_S))
+    robot.on_wake = controller.on_wake
+    if detector:
+        detector.start()
+    mic = asyncio.create_task(robot.keep_mic_open())
+    try:
+        await controller.run()
+    finally:
+        mic.cancel()
+        if detector:
+            detector.stop()
+        if robot.audio:
+            robot.audio.stop()
 
 
 if __name__ == "__main__":
@@ -187,6 +337,12 @@ if __name__ == "__main__":
         import sounddevice as sd
 
         print(sd.query_devices())
+        sys.exit(0)
+    if "--download-model" in sys.argv:
+        from wakeword import download_model
+
+        download_model(WAKEWORD_MODEL)
+        print(f"downloaded {WAKEWORD_MODEL}")
         sys.exit(0)
     try:
         asyncio.run(main())

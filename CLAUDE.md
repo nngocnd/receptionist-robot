@@ -10,7 +10,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
  
 ## Commands
  
-All four components read the single `.env` in the repo root. Use the venv at `.venv` (Windows: `.venv\Scripts\python.exe`). Tests exist only in `agent/tests/`: the Postgres memory (see `memory_pg/` below) and the persona; there is no linter config.
+All four components read the single `.env` in the repo root. Use the venv at `.venv` (Windows: `.venv\Scripts\python.exe`). Tests exist in `agent/tests/` (the Postgres memory, see `memory_pg/` below, the persona and anonymous sessions) and `robot-client/tests/` (state machine, identify, wake word rule); there is no linter config.
  
 ```bash
 pip install -r agent/requirements.txt -r mcp-guest/requirements.txt -r token-server/requirements.txt -r robot-client/requirements.txt
@@ -41,11 +41,12 @@ robot-client ──POST /token (ID code)──► token-server ──dispatch(ag
 ```
  
 - **robot-client/**: a thin client.
-  - `wait_for_activation()` reads the ID code the guest types (hidden). This is the hook for a wake word, a keypad or FaceID.
-  - It sends the code to token-server for a token (it never learns or sends a `user_id`), then publishes the mic (WebRTC APM echo cancellation and noise suppression, `audio_io.py`) and the camera (`camera.py`).
-  - It returns to idle when the room closes.
+  - `activation.py`: the state machine IDLE → IDENTIFYING → CONNECTING → IN_SESSION → COOLDOWN → IDLE, driving `RobotIO` in `client.py`. Only IDLE accepts a wake or a reminder (step 9: `request_reminder`).
+  - `wakeword.py`: openWakeWord `hey_jarvis` on the raw mic (`WAKEWORD_AUDIO_SOURCE=raw|apm`), 80 ms frames at 16 kHz; a wake = score ≥ `WAKEWORD_THRESHOLD` for `WAKEWORD_PATIENCE` frames. Model missing → key press. Eval: `robot-client/evals/wakeword/`.
+  - `identify.py`: the identification slot. The ID code is typed (`console_keys.py`, cancellable); 2 wrong codes, Esc or the 20 s timeout → anonymous session. It returns the token-server grant: the client never learns or sends a `user_id`.
+  - `audio_io.py` opens the mic once for the whole run: the tap feeds the wake word (IDLE) or identify, the WebRTC APM output feeds LiveKit only in a session. Reopened every 5 s if the device fails. It publishes the camera (`camera.py`) in a session.
 - **token-server/**: FastAPI `POST /token` with `{"identity", "code"}`.
-  - Maps the ID code to a `user_id` (`user_codes.py`, file `USER_CODES_FILE` of SHA-256 → user id, reread on change; `new_user_code.py` adds a guest). A wrong code is 403; `CODE_MAX_FAILURES` wrong codes per robot within `CODE_LOCKOUT_S` give 429 (`attempts.py`, in memory, one worker).
+  - No `code` (null) → anonymous session, `user_id` null. Otherwise it maps the ID code to a `user_id` (`user_codes.py`, file `USER_CODES_FILE` of SHA-256 → user id, reread on change; `new_user_code.py` adds a guest). A wrong code is 403; `CODE_MAX_FAILURES` wrong codes per robot within `CODE_LOCKOUT_S` give 429 (`attempts.py`, in memory, one worker).
   - Creates a fresh room per conversation and dispatches the agent with JSON metadata `{"user_id", "trigger", "meeting_id"}`.
   - Robots authenticate with `x-robot-key`. `ROBOT_KEYS` stores only hashes; `new_robot_key.py` creates a key.
 - **mcp-guest/**: the building-specific tools, served over MCP.
@@ -57,6 +58,7 @@ robot-client ──POST /token (ID code)──► token-server ──dispatch(ag
     - The tools on `Receptionist` are the ones that need the job context or a guest id the model must not choose: `end_conversation`, `forget_guest`, `propose_persona_change`, `confirm_persona_change`.
     - A tool must return text: a tool returning None gets no reply, and the robot goes silent.
     - `parse_job_metadata()` reads the dispatch metadata once into `JobInfo`. Empty metadata (console mode) uses `MEMORY_USER_ID`; malformed metadata deletes the room. The model never sees these values.
+    - `user_id` null = anonymous session: no memory load or write, no consent question, and the `GUEST_TOOLS` (forget, consent, persona change) are removed before the session starts.
   - **Session lifecycle**:
     - The session ends on a goodbye (`end_conversation` deletes the room), after `IDLE_TIMEOUT_S` of silence, or on an error (`delete_room_on_close`).
     - The last memory batch is flushed in a shutdown callback, after the room is gone. `SHUTDOWN_TIMEOUT_S` is derived from the backend's `flush_timeout_s`.
@@ -90,7 +92,7 @@ Work in this order. Finish and test a step before starting the next; do not buil
 | 5 | User identification by ID code | Done |
 | 6 | Long-term memory on Postgres | Done: unit tests and eval pass, manual test on the robot passed (consent, facts, update). Mem0 and Qdrant removed. Not yet tried on the robot: two guests, Postgres down, `forget_guest` |
 | 7 | Rename robot (persona memory) | Done in code: `name` is a persona field, unit tests pass (`tests/test_persona.py`). Not yet tried on the robot: rename by voice, then a second session |
-| 8 | Wake word "Hey Dyno" | To do |
+| 8 | Wake word "hey jarvis" + identification slot | Done in code: unit tests pass (`robot-client/tests/`, `agent/tests/test_anonymous.py`). To do on the robot: record the eval set, run `evals/wakeword/run_eval.py`, choose the threshold and the tap point, then the manual test (`docs/step8-wakeword.md`) |
 | 9 | Meeting setup + scheduled wake-up | To do |
 | 10 | Voice ID (ReDimNet2) | Later |
 | 11 | Camera for OpenAI/Azure | Later |
@@ -136,8 +138,11 @@ Design and how-to: `docs/step7-rename.md`.
 - Robot test (2026-12-04): a renamed "Dyno" was said "Đai-nô" in the session but "đi-nô" in the next one: once the guest's audio is gone, the voice model reads the spelling the Vietnamese way. Fix: field `name_pronunciation`, passed as `pronunciation` with a new name, saved with it in one confirm, and cleared when the name changes without one.
  
 ### Step 8: wake word
- 
-- Runs on robot-client, inside the `wait_for_activation()` hook. Listen only while idle, so the robot never wakes itself while speaking.
+
+Design and how-to: `docs/step8-wakeword.md`.
+
+- Runs on robot-client. Listen only while idle, so the robot never wakes itself while speaking.
+- Decided (2026-12-05): pre-trained `hey_jarvis` (no custom "Hey Dyno" model yet); the ID code is typed; the robot is a laptop, so feedback is sound only; the detector gets the raw mic by default, and the eval decides raw vs. APM.
  
 ### Step 9: meeting setup + scheduled wake-up
  
