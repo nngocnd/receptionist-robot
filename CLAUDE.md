@@ -21,7 +21,7 @@ cd token-server && uvicorn main:app --host 0.0.0.0 --port 8000
 cd agent        && python agent.py dev                       # registers the worker with LiveKit
 cd robot-client && python client.py                          # --list-devices to pick mic/speaker
  
-# Docker: server side only (robot-client needs the mic, speaker and camera)
+# Docker: server side only (robot-client needs the mic and speaker)
 docker compose up -d --build                                 # mcp-guest, token-server, postgres, agent-migrate, agent
 docker compose -f docker-compose.yml -f docker-compose.vertex.yml up -d --build   # REALTIME_PROVIDER=vertex
 docker compose logs -f agent
@@ -35,7 +35,7 @@ docker compose logs -f agent
  
 ```
 robot-client ──POST /token (ID code)──► token-server ──dispatch(agent_name, metadata=JSON)──► LiveKit room
-     │ mic/camera/speaker over WebRTC                                                    │
+     │ mic/speaker over WebRTC                                                           │
      └──────────────────────────── room per conversation ─────────────── agent (LiveKit Agents worker)
                                                                             └─ MCP over HTTP ─► mcp-guest
 ```
@@ -45,7 +45,7 @@ robot-client ──POST /token (ID code)──► token-server ──dispatch(ag
   - `schedule.py`: polls `GET /schedule/due` every `SCHEDULE_POLL_S` and hands the earliest due meeting to the controller when it is IDLE.
   - `wakeword.py`: openWakeWord `hey_jarvis` on the raw mic (`WAKEWORD_AUDIO_SOURCE=raw|apm`), 80 ms frames at 16 kHz; a wake = score ≥ `WAKEWORD_THRESHOLD` for `WAKEWORD_PATIENCE` frames. Model missing → key press. Eval: `robot-client/evals/wakeword/`.
   - `identify.py`: the identification slot. The ID code is typed (`console_keys.py`, cancellable); 2 wrong codes, Esc or the 20 s timeout → anonymous session. `IDENTIFY_MODE=voice` (step 10): prompt, a fixed `IDENTIFY_CLIP_S` recording, `POST /session/identify`. It returns the token-server grant: the client never learns or sends a `user_id`.
-  - `audio_io.py` opens the mic once for the whole run: the tap feeds the wake word (IDLE) or identify, the WebRTC APM output feeds LiveKit only in a session. Reopened every 5 s if the device fails. It publishes the camera (`camera.py`) in a session.
+  - `audio_io.py` opens the mic once for the whole run: the tap feeds the wake word (IDLE) or identify, the WebRTC APM output feeds LiveKit only in a session. Reopened every 5 s if the device fails. There is no camera (removed 2026-12-09).
 - **token-server/**: FastAPI `POST /token` with `{"identity", "code"}`.
   - No `code` (null) → anonymous session, `user_id` null. Otherwise it maps the ID code to a `user_id` (`user_codes.py`, file `USER_CODES_FILE` of SHA-256 → user id, reread on change; `new_user_code.py` adds a guest). A wrong code is 403; `CODE_MAX_FAILURES` wrong codes per robot within `CODE_LOCKOUT_S` give 429 (`attempts.py`, in memory, one worker).
   - Creates a fresh room per conversation and dispatches the agent with JSON metadata `{"user_id", "trigger", "meeting_id", "robot_id", "after_reminder"}`.
@@ -57,7 +57,7 @@ robot-client ──POST /token (ID code)──► token-server ──dispatch(ag
   - `web_search` (Tavily), and `register_guest` / `lookup_guest` (mock registry in `mock_guests.json`).
 - **agent/**: everything the AI does.
   - **`agent.py`**: `build_realtime_model()` chooses the speech-to-speech model by `REALTIME_PROVIDER`: `openai`, `azure`, `gemini` or `vertex`.
-    - Video (1 frame/s) is only on Gemini/Vertex. OpenAI and Azure keep every frame as a conversation item, so they stay audio-only.
+    - Audio only on every provider: the camera was removed (2026-12-09).
     - The tools on `Receptionist` are the ones that need the job context or a guest id the model must not choose: `end_conversation`, `forget_guest`, `propose_persona_change`, `confirm_persona_change`, and the meeting tools (`propose_meeting`, `confirm_meeting`, `list_my_meetings`, `cancel_meeting`; `meetings.py`).
     - `trigger == "schedule"` runs `run_announcement()` instead: the `Announcer` agent (no tools, no memory, audio input off) speaks the reminder, then the room is deleted.
     - A tool must return text: a tool returning None gets no reply, and the robot goes silent.
@@ -79,7 +79,7 @@ robot-client ──POST /token (ID code)──► token-server ──dispatch(ag
     - `PERSONA_FIELDS` declares the attributes with their defaults and allowed values. Only overrides are stored, as JSON, so adding a field needs no migration: one line in `PERSONA_FIELDS`, plus its use in `render_persona` in `prompts.py`.
     - A change takes two steps: propose (validate only), then confirm after the guest's yes. On confirm the agent calls `update_instructions`.
   - **`prompts.py`**: all model-facing text.
-    - `build_instructions()` puts together: `INTRO`, the persona, `INSTRUCTIONS`, `VISION`, then the memory notes.
+    - `build_instructions()` puts together: `INTRO`, the persona, `INSTRUCTIONS`, then the memory notes.
     - `MEMORY_EXTRACT` is the extraction prompt, and `MEMORY_CONSENT_*` tell the robot when to ask for consent.
     - The text is written for speech: short sentences, no markdown.
  
@@ -99,7 +99,7 @@ Work in this order. Finish and test a step before starting the next; do not buil
 | 8 | Wake word "hey jarvis" + identification slot | Done in code: unit tests pass (`robot-client/tests/`, `agent/tests/test_anonymous.py`). To do on the robot: record the eval set, run `evals/wakeword/run_eval.py`, choose the threshold and the tap point, then the manual test (`docs/step8-wakeword.md`) |
 | 9 | Meeting setup + scheduled wake-up | Done in code: unit tests pass (`agent/tests/test_meetings.py`, `token-server/tests/`, `robot-client/tests/test_schedule.py`; the Postgres ones need `MEMORY_TEST_PG_DSN`). To do: apply migration `002_meeting`, the manual test in `docs/step9-schedule.md` |
 | 10 | Voice ID (ReDimNet2) | Milestone 1 done in code: unit tests pass (`token-server/tests/test_voiceid.py`, `robot-client/tests/test_identify.py`). To do: apply migration `003_voice_profile`, enroll 2-3 team members, the manual test in `docs/step10-voiceid.md`. Later milestones not started |
-| 11 | Camera for OpenAI/Azure | Later |
+| 11 | Camera for OpenAI/Azure | Dropped (2026-12-09): the camera was removed, the robot is audio only |
  
 ### Step 5: user identification by ID code
  
@@ -171,7 +171,7 @@ Design and how-to: `docs/step10-voiceid.md`.
  
 ### Step 11: camera for OpenAI/Azure
  
-- Instead of streaming frames, a `look_at_camera` tool sends the latest frame as one image when the model needs it.
+- Dropped (2026-12-09): the user removed the camera (`camera.py`, video input, the `VISION` prompt, `opencv-python`). Earlier plan: a `look_at_camera` tool sending the latest frame as one image.
  
 ### Engineering
  
@@ -180,6 +180,6 @@ Design and how-to: `docs/step10-voiceid.md`.
  
 ## Notes
  
-- The README describes an "Expansion hooks" table (wake word, FaceID) and lists what was verified. Read it before changing the audio path or the camera.
+- The README describes an "Expansion hooks" table (wake word, FaceID) and lists what was verified. Read it before changing the audio path.
 - Branch `backup/memory-postgres-20261203` and the `git stash` hold an earlier Postgres memory design (name-based identification, `customers` table, in-session `save_fact` tools). Step 6 did not adopt it; keep it only for reference. `agent/evals/out/` is eval output from that design.
  

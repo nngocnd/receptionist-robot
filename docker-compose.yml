@@ -1,5 +1,5 @@
-# Server side of the robot. robot-client runs outside Docker, on the robot: it needs the mic,
-# speaker and camera. LiveKit itself is not included: LIVEKIT_URL must be reachable from containers.
+# Server side of the robot. robot-client runs outside Docker, on the robot: it needs the mic
+# and speaker. LiveKit itself is not included: LIVEKIT_URL must be reachable from containers.
 name: receptionist-robot
 
 services:

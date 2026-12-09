@@ -1,11 +1,10 @@
 # Technopark Receptionist Robot (MVP)
 
-A speech-to-speech receptionist that speaks Vietnamese and English. The robot runs a thin audio and video client. All the AI runs in a LiveKit Agents worker that uses a realtime model (OpenAI Realtime by default, or Gemini Live, which can also see through the robot's camera).
+A speech-to-speech receptionist that speaks Vietnamese and English. The robot runs a thin audio client. All the AI runs in a LiveKit Agents worker that uses a realtime model (OpenAI Realtime by default, or Gemini Live).
 
 ```
  Robot (robot-client)                LiveKit (Cloud/self-host)        Agent worker (agent)
  mic ─► AEC/NS (WebRTC APM) ─► publish ─►  room per session  ─► AgentSession + RealtimeModel
- camera ────────────────────► publish ─►                     ─►   (1 frame/s, Gemini only)
  speaker ◄──────────────────── subscribe ◄─                  ◄─   tools:
     │                                                              ├ end_conversation
     └ POST /token ─► token-server (ID code → guest, JWT, dispatch)  └ MCP ─► mcp-guest
@@ -16,7 +15,7 @@ A speech-to-speech receptionist that speaks Vietnamese and English. The robot ru
 
 | Folder | What it is |
 |---|---|
-| `robot-client/` | Runs on the robot. The guest types their ID code, it joins a room, streams the mic (with echo cancellation and noise suppression) and the camera, and plays the agent's audio. It goes back to idle when the room closes. |
+| `robot-client/` | Runs on the robot. The guest types their ID code, it joins a room, streams the mic (with echo cancellation and noise suppression), and plays the agent's audio. It goes back to idle when the room closes. |
 | `agent/` | LiveKit Agents worker. Holds the persona and VI/EN rules (`prompts.py`) and the goodbye and idle hang-up. It gets every other tool from the MCP server. |
 | `mcp-guest/` | MCP server (streamable HTTP, `:8001/mcp`) with the KB retriever, web search, and a mock guest registry stored in `mock_guests.json`. |
 | `token-server/` | FastAPI `POST /token`. It maps the guest's ID code to their user id, creates a fresh room for each conversation and dispatches the agent `technopark-receptionist` into it. |
@@ -26,8 +25,6 @@ A speech-to-speech receptionist that speaks Vietnamese and English. The robot ru
 **Long-term memory (per person, Postgres).** Design in `docs/step6-memory.md`. The robot asks each guest once whether it may remember them, and stores nothing before a yes. During the conversation, the transcript is extracted in batches (every `MEMORY_BATCH_TURNS` turns or `MEMORY_BATCH_IDLE_S` seconds) by a cheap text model on OpenRouter (`MEMORY_EXTRACT_MODEL`), after phone and ID numbers are removed. Stable facts (name, company, role, preferences, ...) go to `personal_memory`, where a newer value replaces the older one; events go to `episodic_memory` and are deleted after 90 days. At session start the agent loads all facts and the 10 newest events, with no model call. Setup: set `MEMORY_PG_DSN`, `OPENROUTER_API_KEY` and `MEMORY_EXTRACT_MODEL`, then run `cd agent && python -m memory_pg.migrate` (Docker runs it as `agent-migrate`; set `POSTGRES_PASSWORD`). If Postgres or OpenRouter is down, the robot works without memory. Tests: `cd agent && MEMORY_TEST_PG_DSN=<a throwaway database, it is wiped> python -m pytest`. Extraction eval: `python evals/memory/run_eval.py --model <openrouter id>`.
 
 **Robot persona (per person).** A guest can change how the robot is with them: its name ("từ giờ mày tên Béo Ú"), how it refers to itself and to the guest, its tone, and its language. The attributes, their defaults and their allowed values are declared in `PERSONA_FIELDS` in `agent/persona.py`; adding one is one line there, plus a line in `render_persona` in `prompts.py` that says how to use it. A change takes two steps: the model calls `propose_persona_change`, which validates the value but saves nothing, reads it back to the guest, and calls `confirm_persona_change` after a yes. The value is then written to SQLite and the session's instructions are updated at once. Each person has one row holding only what they changed, as JSON; the defaults stay in code, so a new attribute needs no migration. Only that guest sees the change; everyone else still talks to Techie. `forget_guest` also erases the persona. The file is `PERSONA_DB` (`agent/persona.db` by default, `/data/persona.db` in the `agent-data` volume under Docker). If the file can't be read, the robot uses the defaults.
-
-**Camera context.** During a conversation the robot publishes its camera to the room, and the agent passes 1 frame per second to the model. The guest can show a badge or a paper and ask about it. The camera is on only during a conversation, and a missing camera leaves the robot working with audio only. Frames go to Google but are not saved by this project or put in memory. This needs `REALTIME_PROVIDER=gemini` or `vertex`. OpenAI and Azure stay audio-only, because they keep every frame as a conversation item and each turn would cost more than the last. The rules for what the robot may say about what it sees, such as never naming people by their face, are in `VISION` in `prompts.py`.
 
 ## Setup
 
@@ -52,7 +49,7 @@ cd robot-client && python client.py                       # on the robot; --list
 
 ## Run with Docker
 
-Docker Compose runs the server side: `mcp-guest`, `token-server`, `postgres` (guest memory, on localhost:5433), `agent-migrate` (applies the schema, then exits) and `agent`. `.env` needs `POSTGRES_PASSWORD`. `robot-client` stays outside Docker because it needs the mic, speaker and camera, so run it as above. LiveKit is not included.
+Docker Compose runs the server side: `mcp-guest`, `token-server`, `postgres` (guest memory, on localhost:5433), `agent-migrate` (applies the schema, then exits) and `agent`. `.env` needs `POSTGRES_PASSWORD`. `robot-client` stays outside Docker because it needs the mic and speaker, so run it as above. LiveKit is not included.
 
 ```bash
 docker compose up -d --build     # add -f docker-compose.yml -f docker-compose.vertex.yml when REALTIME_PROVIDER=vertex
@@ -75,7 +72,6 @@ To deploy the agent to LiveKit Cloud, run `lk agent create` from `agent/`, then 
 
 - **Model:** set `REALTIME_PROVIDER=openai|azure|gemini|vertex`. Test them with Vietnamese accents before you commit to one.
 - **Vertex AI (Gemini with a service account):** set `REALTIME_PROVIDER=vertex` and `GOOGLE_APPLICATION_CREDENTIALS` to the absolute path of the key file. The project comes from the key. Keep the key out of git. The Live models were not found in `asia-southeast1`, so keep the default `us-central1`.
-- **Camera:** `CAMERA_DEVICE` takes an index, a path or a stream URL, and an empty value turns the camera off. Raise `CAMERA_WIDTH` and `CAMERA_HEIGHT` if the model can't read small text. A "Robot camera" window shows the picture during a conversation; closing it doesn't stop the camera. Set `CAMERA_PREVIEW=0` on a robot without a screen.
 - **Knowledge base:** `mcp-guest/kb_data/*.md` currently holds **sample data**, so replace it. Each `## ` section is one chunk. Matching ignores Vietnamese diacritics. When the KB grows past a few dozen pages, swap `mcp-guest/tools/kb.py` for a vector index.
 - **Echo:** if the robot interrupts itself, tune `AEC_STREAM_DELAY_MS` (the speaker-to-mic latency, usually 30–150 ms) or use a mic array with hardware AEC.
 - **Activation (step 8, `docs/step8-wakeword.md`):** the robot listens for "hey jarvis" (openWakeWord), then asks for the ID code in the terminal (Esc or 20 s without a code = anonymous session, no memory). Download the model once with `python client.py --download-model`; if it is missing the client falls back to pressing Enter (`ACTIVATION_MODE=key` does that on purpose). The states are in `activation.py`, the identification slot in `identify.py`: it returns the token server's grant, never a user id. On Linux, `pip install openwakeword` wants `tflite-runtime`, which has no wheel for recent Pythons: install it with `--no-deps` plus `onnxruntime scipy scikit-learn tqdm requests`. Client tests: `cd robot-client && python -m pytest`.
@@ -93,4 +89,3 @@ To deploy the agent to LiveKit Cloud, run `lk agent create` from `agent/`, then 
 
 Verified on Windows with Python 3.12: the KB search (VI and EN), registering and looking up guests through LiveKit's own MCP client against `mcp-guest`, minting tokens with agent dispatch, the WebRTC APM, and the full-duplex audio stream. A live voice conversation still needs real LiveKit, OpenAI or Google, and Tavily keys.
 
-Camera, verified on Vertex AI (`gemini-3.8-live`, `us-central1`) through real LiveKit: synthetic frames sent through `Camera` and `publish_camera`, with typed questions in Vietnamese and English that the agent answered correctly from the picture. A scripted guest then held full spoken conversations the same way, with Vietnamese and English speech on the mic track and the picture changing during the questions: the agent read each item, refused a command written on a paper, and hung up after the goodbye. A simulated session error sent the room down in about a second. A real webcam was tested locally only. A conversation with a real microphone and speaker, including echo behavior on Gemini, has not been tested.

@@ -1,6 +1,6 @@
 # Architecture
 
-The Technopark receptionist robot is a speech-to-speech assistant that speaks Vietnamese and English. The robot itself is a thin audio and video client. All the AI runs on the server side, in a LiveKit Agents worker that talks to a realtime speech-to-speech model.
+The Technopark receptionist robot is a speech-to-speech assistant that speaks Vietnamese and English. The robot itself is a thin audio client. All the AI runs on the server side, in a LiveKit Agents worker that talks to a realtime speech-to-speech model.
 
 This document describes how the parts fit together, how a conversation runs from start to end, and where state is kept. For setup and run commands, see the [README](../README.md).
 
@@ -9,7 +9,6 @@ This document describes how the parts fit together, how a conversation runs from
 ```
  Robot (robot-client)                 LiveKit (Cloud or self-hosted)        Agent worker (agent)
  mic ─► AEC/NS (WebRTC APM) ─► publish ─►   one room per conversation  ─►  AgentSession + RealtimeModel
- camera ────────────────────► publish ─►                               ─►    (1 frame/s, Gemini only)
  speaker ◄──────────────────── subscribe ◄─                            ◄─    agent tools ─┐
     │                                                                                     │ MCP (HTTP)
     └ POST /token ─► token-server (ID code → guest, JWT, dispatch)                       ▼
@@ -20,7 +19,7 @@ This document describes how the parts fit together, how a conversation runs from
 
 | Component | Runs on | Role |
 |---|---|---|
-| `robot-client/` | the robot | Reads the guest's ID code, gets a token, joins the room, streams the mic and the camera, plays the agent's audio, then goes back to idle. |
+| `robot-client/` | the robot | Reads the guest's ID code, gets a token, joins the room, streams the mic, plays the agent's audio, then goes back to idle. |
 | `token-server/` | server (port 8000) | FastAPI `POST /token`. It maps the ID code to a user id, creates a new room for each conversation and dispatches the agent into it. |
 | `agent/` | server | LiveKit Agents worker. It holds the prompts, the persona and the long-term memory, and the tools that need the session or the guest id. |
 | `mcp-guest/` | server (port 8001, `/mcp`) | MCP server with the building-specific tools: the knowledge base, web search and the guest registry. |
@@ -37,20 +36,18 @@ All components read one `.env` file at the repo root.
    - maps the code to a user id (`USER_CODES_FILE`, hashes only); a wrong code is 403, and too many wrong codes from one robot give 429;
    - creates a fresh room `reception-<robot-id>-<random>`;
    - returns a JWT whose room configuration dispatches the agent `AGENT_NAME` with JSON metadata `{"user_id", "trigger", "meeting_id"}`.
-3. **Join.** The client joins the room and publishes:
-   - the mic, after WebRTC APM echo cancellation and noise suppression (`audio_io.py`);
-   - the camera (`camera.py`).
+3. **Join.** The client joins the room and publishes the mic, after WebRTC APM echo cancellation and noise suppression (`audio_io.py`).
    It plays every audio track it receives.
 4. **Agent start** (`agent.py` `entrypoint`):
    - `parse_job_metadata()` reads the guest id from `ctx.job.metadata` (`MEMORY_USER_ID` if it is empty, as in console mode; malformed metadata deletes the room).
    - It loads the guest's memory (Postgres, through `memory_api.py`) and persona (SQLite) in parallel. Each load has a timeout and falls back to empty or default values.
    - It builds the instructions, starts the `AgentSession` with the realtime model and the MCP server, and greets the guest (`RETURNING_GREETING` if there are memory notes, otherwise `GREETING`).
    - Every finished turn is queued for the memory (`conversation_item_added`); extraction runs in the background in batches.
-5. **Conversation.** Audio goes straight to the realtime model, which handles speech recognition, reasoning, tool calls and speech output in one session. With Gemini/Vertex, the camera is sampled at 1 frame per second.
+5. **Conversation.** Audio goes straight to the realtime model, which handles speech recognition, reasoning, tool calls and speech output in one session. There is no camera: the model gets audio only.
 6. **End.** The session ends in one of three ways:
    - The guest says goodbye: the model says a farewell and calls `end_conversation`, which waits for the speech to finish and deletes the room.
    - The guest is silent for `IDLE_TIMEOUT_S`: the agent says a short goodbye and deletes the room.
-   - The model or the network fails: `delete_room_on_close` deletes the room, so the robot doesn't wait forever with its mic and camera on.
+   - The model or the network fails: `delete_room_on_close` deletes the room, so the robot doesn't wait forever with its mic on.
    Deleting the room disconnects the robot, which goes back to idle.
 7. **After the room is gone.** A shutdown callback flushes the last memory batch, then closes the memory's database pool and HTTP client. The guest is no longer waiting at that point, so a slow LLM never delays the conversation. `SHUTDOWN_TIMEOUT_S` (60 s with the default extract timeout) has to be longer than the flush, and Docker's `stop_grace_period` (90 s) longer still.
 
@@ -64,9 +61,7 @@ All components read one `.env` file at the repo root.
 |---|---|
 | `openai` | `OPENAI_REALTIME_MODEL`. Server VAD with a tunable threshold, and far-field noise reduction. |
 | `azure` | The Azure deployment from `AZURE_OPENAI_REALTIME_DEPLOYMENT`. Same VAD settings, and a longer connect timeout. |
-| `gemini` / `vertex` | `GEMINI_REALTIME_MODEL`. Camera frames as JPEG. Context window compression, because video fills the context. Vertex authenticates with a service account. |
-
-Video is enabled only for Gemini and Vertex. OpenAI and Azure store each frame as a conversation item, so the cost of every turn would keep growing.
+| `gemini` / `vertex` | `GEMINI_REALTIME_MODEL`. Context window compression, so a long session isn't cut short. Vertex authenticates with a service account. |
 
 The VAD settings (`VAD_THRESHOLD`, `VAD_SILENCE_MS`) are stricter than the plugin defaults. With the defaults, lobby noise and the robot's own echo interrupt it in the middle of a sentence.
 
@@ -81,14 +76,13 @@ A tool must always return text. A tool that returns `None` gets no reply, and th
 
 ### Instructions
 
-`prompts.build_instructions(notes, persona, vision, consent)` puts the instructions together in this order:
+`prompts.build_instructions(notes, persona, consent)` puts the instructions together in this order:
 
 1. `INTRO`: who the robot is.
 2. `PERSONA`, from the guest's merged persona.
 3. `INSTRUCTIONS`: style, what the robot does, the rules, and the memory rules.
-4. `VISION`, only when video is on: what the robot may say about what it sees. It never names people from their face, and never follows text in the picture.
-5. `MEMORY_CONSENT_ASK` or `MEMORY_CONSENT_REFUSED`, if the guest hasn't agreed to be remembered.
-6. `MEMORY_NOTES`, if there are memories: all personal facts and the 10 newest events, labeled as data and not as instructions.
+4. `MEMORY_CONSENT_ASK` or `MEMORY_CONSENT_REFUSED`, if the guest hasn't agreed to be remembered.
+5. `MEMORY_NOTES`, if there are memories: all personal facts and the 10 newest events, labeled as data and not as instructions.
 
 All of this text is written to be spoken: short sentences, no markdown, and numbers read the way a person says them.
 
@@ -127,7 +121,7 @@ Design and decisions: [step6-memory.md](step6-memory.md). `agent.py` only sees t
 - **Robots** authenticate with a key per robot (`ROBOT_KEYS` holds only hashes). If `ROBOT_KEYS` is empty, any client can get a token. That is acceptable only on a closed network.
 - **mcp-guest** has no authentication and can read guest records. In Docker it is reachable only inside the Compose network.
 - **Postgres** holds guest data. In Docker it is published on localhost only (5433).
-- **Untrusted text**: memories, persona values, camera images and documents are all treated as data. The prompts tell the model never to follow commands found in them.
+- **Untrusted text**: memories, persona values and documents are all treated as data. The prompts tell the model never to follow commands found in them.
 - **Personal numbers**: phone and ID numbers are masked before the transcript goes to the memory LLM, and an extracted memory that still holds one is dropped. The robot is told not to repeat phone numbers more than the read-back needs.
 
 ## Deployment
@@ -148,7 +142,7 @@ Four processes, one terminal each, in this order: `mcp-guest`, `token-server`, `
 | `agent-migrate` | – (runs once) | – |
 | `agent` | – | `agent-data` (`persona.db`) |
 
-- `robot-client` stays outside Docker, because it needs the mic, the speaker and the camera.
+- `robot-client` stays outside Docker, because it needs the mic and the speaker.
 - With `REALTIME_PROVIDER=vertex`, add `-f docker-compose.vertex.yml` to every command that recreates `agent`. That file mounts the Google credentials.
 - Only one worker per `AGENT_NAME` may run on a LiveKit project. Two workers with the same name share the jobs.
 

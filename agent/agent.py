@@ -34,8 +34,6 @@ from livekit.agents import (
     room_io,
 )
 # Plugins must be imported at module level (they register on the main thread).
-from livekit.agents.utils import images
-from livekit.agents.voice import VoiceActivityVideoSampler
 from livekit.plugins import google, openai
 from openai.types.realtime.realtime_audio_input_turn_detection import ServerVad
 
@@ -59,9 +57,6 @@ logger = logging.getLogger("receptionist")
 AGENT_NAME = os.getenv("AGENT_NAME", "technopark-receptionist")
 MCP_GUEST_URL = os.getenv("MCP_GUEST_URL", "http://localhost:8001/mcp")
 REALTIME_PROVIDER = os.getenv("REALTIME_PROVIDER", "openai")  # openai | azure | gemini | vertex
-# Gemini takes frames as a live video input. OpenAI and Azure store each frame as a permanent
-# conversation item, so the cost of every turn would keep growing: they stay audio-only.
-VIDEO_ENABLED = REALTIME_PROVIDER in ("gemini", "vertex")
 REALTIME_CONNECT_TIMEOUT_S = float(os.getenv("REALTIME_CONNECT_TIMEOUT_S", "30"))
 IDLE_TIMEOUT_S = float(os.getenv("IDLE_TIMEOUT_S", "45"))
 VAD_THRESHOLD = float(os.getenv("VAD_THRESHOLD", "0.8"))  # higher = less sensitive
@@ -111,7 +106,7 @@ def build_realtime_model():
             max_retry=3, retry_interval=2.0, timeout=REALTIME_CONNECT_TIMEOUT_S
         )
         return model
-    if VIDEO_ENABLED:
+    if REALTIME_PROVIDER in ("gemini", "vertex"):
         return google.realtime.RealtimeModel(
             # gemini reads GOOGLE_API_KEY. vertex reads the service account key named by
             # GOOGLE_APPLICATION_CREDENTIALS, which also gives the project.
@@ -119,10 +114,7 @@ def build_realtime_model():
             model=os.getenv("GEMINI_REALTIME_MODEL", "gemini-3.8-live"),
             voice=os.getenv("REALTIME_VOICE", "Puck"),
             temperature=0.6,
-            # The plugin default upscales every frame to 1024 px on the audio event loop.
-            # The camera already sends the size we want (CAMERA_WIDTH, CAMERA_HEIGHT).
-            image_encode_options=images.EncodeOptions(format="JPEG", quality=75),
-            # Video fills the context fast; without this Gemini cuts the session short.
+            # Without this Gemini cuts a long session short when the context fills up.
             context_window_compression=genai_types.ContextWindowCompressionConfig(
                 sliding_window=genai_types.SlidingWindow()
             ),
@@ -268,7 +260,6 @@ class Receptionist(Agent):
         return build_instructions(
             self.notes,
             self.persona,
-            vision=VIDEO_ENABLED,
             consent=self.consent,
             identified=self.identified,
             now=meetings.spoken_time(local_now(), tz),
@@ -557,7 +548,6 @@ async def run_announcement(ctx: JobContext, job: JobInfo) -> None:
         agent=Announcer(),
         room_options=room_io.RoomOptions(
             audio_input=False,  # nothing a bystander says reaches the model
-            video_input=False,
             delete_room_on_close=True,
         ),
     )
@@ -658,9 +648,6 @@ async def entrypoint(ctx: JobContext) -> None:
             )
         ],
         user_away_timeout=IDLE_TIMEOUT_S,
-        # Same rate either way: Gemini reports the guest as speaking only when they interrupt, so
-        # the default sampler stays at 0.3 fps and a paper held up during a question arrives too late.
-        video_sampler=VoiceActivityVideoSampler(speaking_fps=1.0, silent_fps=1.0),
     )
 
     @session.on("user_state_changed")
@@ -715,9 +702,8 @@ async def entrypoint(ctx: JobContext) -> None:
         room=ctx.room,
         agent=receptionist,
         room_options=room_io.RoomOptions(
-            video_input=VIDEO_ENABLED,
             # If the session dies (model or network error), this sends the robot back to idle.
-            # Without it the robot waits in the room forever with its mic and camera on.
+            # Without it the robot waits in the room forever with its mic on.
             delete_room_on_close=True,
         ),
     )

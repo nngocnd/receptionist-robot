@@ -2,7 +2,7 @@
 
 Idle (listening for "hey jarvis") -> identify the guest (ID code typed, or voice: IDENTIFY_MODE) -> token server maps the
 code to a guest and returns a token (no code: an anonymous session) -> join a LiveKit room ->
-stream mic, publish the camera, play agent audio -> room closes (goodbye / idle timeout) ->
+stream mic, play agent audio -> room closes (goodbye / idle timeout) ->
 cooldown -> idle. The states are in activation.py, the identification slot in identify.py
 (docs/step8-wakeword.md).
 """
@@ -21,7 +21,6 @@ from livekit import rtc
 import console_keys
 from activation import Controller, Grant, State, Timing, TokenServerUnreachable
 from audio_io import CHANNELS, SAMPLE_RATE, TAP_RAW, DuplexAudio
-from camera import Camera
 from identify import IDENTIFIERS, CODE_MAX, CodeRefused, IdentifyContext, MicRecorder
 from presence import SpeechGate
 from schedule import DueMeeting, Scheduler
@@ -42,12 +41,6 @@ ROBOT_KEY = os.getenv("ROBOT_KEY", "")  # this robot's own key, made by token-se
 INPUT_DEVICE = os.getenv("AUDIO_INPUT_DEVICE") or None
 OUTPUT_DEVICE = os.getenv("AUDIO_OUTPUT_DEVICE") or None
 AEC_DELAY_MS = int(os.getenv("AEC_STREAM_DELAY_MS", "50"))
-CAMERA_DEVICE = os.getenv("CAMERA_DEVICE", "0")  # index, path or stream URL; empty turns it off
-CAMERA_WIDTH = int(os.getenv("CAMERA_WIDTH", "640"))
-CAMERA_HEIGHT = int(os.getenv("CAMERA_HEIGHT", "480"))
-CAMERA_FPS = float(os.getenv("CAMERA_FPS", "5"))
-CAMERA_PREVIEW = os.getenv("CAMERA_PREVIEW", "1") != "0"  # show what the camera sees in a window
-CAMERA_MAX_BITRATE = 1_000_000  # enough for the model to read a badge or a sheet of paper
 
 # Roadmap step 8: wake word + identification (docs/step8-wakeword.md)
 ACTIVATION_MODE = os.getenv("ACTIVATION_MODE", "wakeword")  # wakeword | key (Enter, for development)
@@ -74,37 +67,6 @@ REMINDER_SPEECH_DBFS = float(os.getenv("REMINDER_SPEECH_DBFS", "-35"))  # louder
 
 def _device(value: str | None) -> int | str | None:
     return int(value) if value and value.isdigit() else value
-
-
-async def publish_camera(room: rtc.Room) -> Camera | None:
-    """Audio is what matters: a missing camera logs a warning and the session goes on."""
-    if not CAMERA_DEVICE:
-        return None
-    camera = Camera(
-        _device(CAMERA_DEVICE), CAMERA_WIDTH, CAMERA_HEIGHT, CAMERA_FPS, preview=CAMERA_PREVIEW
-    )
-    if not await asyncio.to_thread(camera.open):
-        log.warning("camera %s not available; continuing with audio only", CAMERA_DEVICE)
-        return None
-    try:
-        track = rtc.LocalVideoTrack.create_video_track("robot-camera", camera.source)
-        await room.local_participant.publish_track(
-            track,
-            rtc.TrackPublishOptions(
-                source=rtc.TrackSource.SOURCE_CAMERA,
-                # One consumer, so a single sharp layer; simulcast could hand the agent a small one.
-                simulcast=False,
-                video_encoding=rtc.VideoEncoding(
-                    max_bitrate=CAMERA_MAX_BITRATE, max_framerate=CAMERA_FPS
-                ),
-            ),
-        )
-    except Exception:
-        camera.stop()
-        raise
-    camera.start()
-    log.info("camera %s publishing", CAMERA_DEVICE)
-    return camera
 
 
 class RobotIO:
@@ -310,7 +272,6 @@ class RobotIO:
         room = rtc.Room(loop=self._loop)
         done = asyncio.Event()
         play_tasks: set[asyncio.Task] = set()
-        camera: Camera | None = None
 
         @room.on("track_subscribed")
         def _on_track(track: rtc.Track, _pub, participant: rtc.RemoteParticipant) -> None:
@@ -341,14 +302,11 @@ class RobotIO:
                 track, rtc.TrackPublishOptions(source=rtc.TrackSource.SOURCE_MICROPHONE)
             )
             joined()  # IN_SESSION: the mic now goes to the room
-            camera = await publish_camera(room)
             await done.wait()
             await asyncio.sleep(0.5)  # let the last words reach the playback buffer
         finally:
             self._source = None
             self._route()
-            if camera:
-                await asyncio.to_thread(camera.stop)
             for t in play_tasks:
                 t.cancel()
             await room.disconnect()
