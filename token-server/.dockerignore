@@ -6,3 +6,4 @@ __pycache__/
 *.pyc
 user_codes.json
 user_codes.tmp
+enroll_data/

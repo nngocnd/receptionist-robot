@@ -18,24 +18,34 @@ GET  /schedule/due?identity=robot-01            ->  [{"meeting_id", "remind_at",
 POST /session/reminder {"identity", "meeting_id"} ->  a grant for the announcement session, or 409
 POST /token may carry "after_reminder": the meeting just announced. It reaches the agent only if
 that meeting belongs to the guest the code identifies.
+
+Voice ID (Roadmap step 10, Milestone 1, docs/step10-voiceid.md; see voiceid.py):
+POST /session/identify?identity=robot-01[&after_reminder=...]  body: WAV, 16 kHz mono
+  -> a grant like /token, plus "identified": true | false. Unknown voice, no profile, or the
+  model failing: an anonymous session. Every decision is logged with its scores.
 """
+
+import asyncio
 
 from contextlib import asynccontextmanager
 import json
 import logging
 import os
 from pathlib import Path
+import time
 import uuid
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, Header, HTTPException, Query
+from fastapi import FastAPI, Header, HTTPException, Query, Request
 from livekit import api
+import numpy as np
 from pydantic import BaseModel, Field
 
 from attempts import Attempts
 import robot_keys
 from schedule import Schedule
 import user_codes
+import voiceid
 
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")  # project-root .env
 
@@ -62,6 +72,33 @@ ATTEMPTS = Attempts(
 SCHEDULE = Schedule(os.getenv("MEMORY_PG_DSN", ""))
 if not SCHEDULE.enabled:
     log.warning("MEMORY_PG_DSN is not set: meeting reminders are off")
+
+
+def _float_env(name: str, temporary: float) -> float:
+    value = os.getenv(name, "").strip()
+    if value:
+        return float(value)
+    log.warning("%s is not set: using the temporary %.2f until the eval sets it", name, temporary)
+    return temporary
+
+
+# Voice ID: the same Postgres (table voice_profile). Unset model: every voice is unknown.
+VOICEID_MODEL = os.getenv("VOICEID_MODEL", "").strip()
+VOICEID_TIMEOUT_S = float(os.getenv("VOICEID_TIMEOUT_S", "10"))
+VOICEID_MAX_BYTES = 2_000_000  # ~60 s of 16 kHz mono; the robot sends at most a few seconds
+VOICE_ENCODER = None
+VOICE_PROFILES = voiceid.VoiceProfiles(SCHEDULE.pool)
+VOICEID_ACCEPT = VOICEID_MARGIN = 0.0
+if VOICEID_MODEL:
+    VOICEID_ACCEPT = _float_env("VOICEID_ACCEPT", voiceid.TEMP_ACCEPT)
+    VOICEID_MARGIN = _float_env("VOICEID_MARGIN", voiceid.TEMP_MARGIN)
+    try:
+        VOICE_ENCODER = voiceid.load_encoder(VOICEID_MODEL, Path(__file__).resolve().parent)
+        log.info("voice ID model %s loaded", VOICE_ENCODER.name)
+    except Exception:
+        log.exception("voice ID model %r failed to load: every voice is unknown", VOICEID_MODEL)
+    if not SCHEDULE.enabled:
+        log.warning("MEMORY_PG_DSN is not set: no voice profiles, every voice is unknown")
 
 
 @asynccontextmanager
@@ -156,6 +193,58 @@ async def token(req: TokenRequest, x_robot_key: str = Header(default="")) -> dic
         f" after_reminder={after_reminder}" if after_reminder else "",
     )
     return info
+
+
+async def identify_voice(clip: np.ndarray) -> str | None:
+    """The enrolled guest this clip belongs to, or None. Never raises: a failure is unknown."""
+    if VOICE_ENCODER is None or not SCHEDULE.enabled:
+        log.info("voiceid decision=unknown (voice ID off)")
+        return None
+    if len(clip) < voiceid.MIN_CLIP_S * voiceid.RATE:
+        log.info("voiceid decision=unknown (clip %.1f s, too short)", len(clip) / voiceid.RATE)
+        return None
+    try:
+        t0 = time.perf_counter()
+        embedding, profiles = await asyncio.wait_for(
+            asyncio.gather(asyncio.to_thread(VOICE_ENCODER.embed, clip), VOICE_PROFILES.active(VOICE_ENCODER.name)),
+            VOICEID_TIMEOUT_S,
+        )
+        ms = (time.perf_counter() - t0) * 1000
+    except Exception:
+        log.exception("voice ID failed; the session starts anonymous")
+        return None
+    decision = voiceid.match(embedding, profiles, VOICEID_ACCEPT, VOICEID_MARGIN)
+    log.info(
+        "%s profiles=%d clip=%.1fs took=%.0fms accept=%.2f margin=%.2f", decision.log_line(),
+        len(profiles), len(clip) / voiceid.RATE, ms, VOICEID_ACCEPT, VOICEID_MARGIN,
+    )
+    return decision.user_id
+
+
+@app.post("/session/identify")
+async def session_identify(
+    request: Request,
+    identity: str = Query(default="robot-01", max_length=64),
+    after_reminder: str | None = Query(default=None, max_length=64),
+    x_robot_key: str = Header(default=""),
+) -> dict:
+    check_robot(identity, x_robot_key)
+    body = await request.body()
+    if len(body) > VOICEID_MAX_BYTES:
+        raise HTTPException(status_code=413, detail="clip too long")
+    try:
+        clip = voiceid.read_wav(body)  # the clip lives in memory for this request only
+    except voiceid.BadClip as e:
+        raise HTTPException(status_code=400, detail=str(e)) from None
+
+    user_id = await identify_voice(clip)
+    after = await checked_after_reminder(identity, after_reminder, user_id)
+    info = grant(identity, {
+        "user_id": user_id, "trigger": "wake_word", "meeting_id": None,
+        "robot_id": identity, "after_reminder": after,
+    })
+    log.info("token issued by voice robot=%s user=%s room=%s", identity, user_id or "anonymous", info["room"])
+    return {**info, "identified": user_id is not None}
 
 
 @app.get("/schedule/due")

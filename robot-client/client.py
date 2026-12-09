@@ -1,6 +1,6 @@
 """Technopark receptionist robot client.
 
-Idle (listening for "hey jarvis") -> identify the guest (ID code, typed) -> token server maps the
+Idle (listening for "hey jarvis") -> identify the guest (ID code typed, or voice: IDENTIFY_MODE) -> token server maps the
 code to a guest and returns a token (no code: an anonymous session) -> join a LiveKit room ->
 stream mic, publish the camera, play agent audio -> room closes (goodbye / idle timeout) ->
 cooldown -> idle. The states are in activation.py, the identification slot in identify.py
@@ -59,7 +59,8 @@ WAKEWORD_AUDIO_SOURCE = os.getenv("WAKEWORD_AUDIO_SOURCE", TAP_RAW)  # raw | apm
 WAKEWORD_SPEEX_NS = _bool("WAKEWORD_SPEEX_NS", False)  # openWakeWord's own noise suppression
 WAKEWORD_VAD_THRESHOLD = float(os.getenv("WAKEWORD_VAD_THRESHOLD", "0"))  # 0 = its VAD off
 WAKEWORD_DEBUG_SAVE = _bool("WAKEWORD_DEBUG_SAVE", False)  # 3 s before each wake, local files
-IDENTIFY_MODE = os.getenv("IDENTIFY_MODE", "code")  # code | none (always anonymous); voice: step 10
+IDENTIFY_MODE = os.getenv("IDENTIFY_MODE", "code")  # code | voice (step 10) | none (always anonymous)
+IDENTIFY_CLIP_S = float(os.getenv("IDENTIFY_CLIP_S", "5"))  # voice: fixed recording (Milestone 1)
 IDENTIFY_TIMEOUT_S = float(os.getenv("IDENTIFY_TIMEOUT_S", "20"))
 IDENTIFY_CODE_TRIES = int(os.getenv("IDENTIFY_CODE_TRIES", "2"))
 MIC_RETRY_S = 5.0
@@ -220,6 +221,9 @@ class RobotIO:
             read_code=lambda prompt: console_keys.read_line(prompt, allowed="0123456789", max_len=CODE_MAX),
             recorder=self._recorder,
             max_tries=IDENTIFY_CODE_TRIES,
+            send_clip=lambda wav: self.fetch_voice_grant(wav, after_reminder),
+            wait_quiet=self.wait_quiet,
+            clip_s=IDENTIFY_CLIP_S,
         )
         try:
             return await self._identify(ctx)
@@ -243,6 +247,26 @@ class RobotIO:
         if resp.status_code == 429:
             wait = resp.headers.get("Retry-After", "?")
             raise CodeRefused(f"too many wrong codes, try again in {wait} s", locked=True)
+        if resp.status_code >= 500:
+            raise TokenServerUnreachable(f"token server error {resp.status_code}")
+        resp.raise_for_status()
+        return resp.json()
+
+    async def fetch_voice_grant(self, wav: bytes, after_reminder: str | None = None) -> Grant:
+        """Step 10: the token server matches the voice; an unknown one gets an anonymous grant."""
+        params = {"identity": ROBOT_ID}
+        if after_reminder:
+            params["after_reminder"] = after_reminder
+        try:
+            async with httpx.AsyncClient(timeout=20) as client:
+                resp = await client.post(
+                    f"{TOKEN_SERVER_URL}/session/identify",
+                    params=params,
+                    content=wav,
+                    headers={"x-robot-key": ROBOT_KEY, "content-type": "audio/wav"},
+                )
+        except httpx.TransportError as e:
+            raise TokenServerUnreachable(str(e)) from e
         if resp.status_code >= 500:
             raise TokenServerUnreachable(f"token server error {resp.status_code}")
         resp.raise_for_status()
@@ -371,7 +395,6 @@ async def main() -> None:
     if IDENTIFY_MODE not in IDENTIFIERS:
         raise SystemExit(
             f"IDENTIFY_MODE must be one of {', '.join(IDENTIFIERS)}, not {IDENTIFY_MODE!r}"
-            + (" (voice comes with Roadmap step 10)" if IDENTIFY_MODE == "voice" else "")
         )
     loop = asyncio.get_running_loop()
     controller: Controller | None = None

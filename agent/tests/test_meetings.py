@@ -275,10 +275,28 @@ async def test_forget_deletes_meetings(monkeypatch):
             return 0
 
     monkeypatch.setattr(agent, "MEETINGS", Spy())
+    class SpyVoice:
+        async def forget(self, user_id):
+            calls.append(("voice", user_id))
+            return 1
+
     monkeypatch.setattr(agent, "MEMORY", SpyMemory())
+    monkeypatch.setattr(agent, "VOICE_PROFILES", SpyVoice())  # never the real table
     monkeypatch.setattr(persona, "store", lambda: type("P", (), {"delete": lambda self, u: None})())
     await guest().forget_guest(None)
-    assert ("meetings", "guest-1") in calls and ("memory", "guest-1") in calls
+    assert {("meetings", "guest-1"), ("memory", "guest-1"), ("voice", "guest-1")} <= set(calls)
+
+
+@needs_pg
+async def test_forget_deletes_the_voice_profile(pool):
+    import voice_profile
+
+    await pool.execute(
+        "INSERT INTO voice_profile (user_id, embedding, model, n_samples) VALUES ('guest-1', '{1,0}', 'm', 1),"
+        " ('guest-2', '{0,1}', 'm', 1)"
+    )
+    assert await voice_profile.VoiceProfiles("", pool=pool).forget("guest-1") == 1
+    assert [r["user_id"] for r in await pool.fetch("SELECT user_id FROM voice_profile")] == ["guest-2"]
 
 
 # --- the table (Postgres) --------------------------------------------------------------------

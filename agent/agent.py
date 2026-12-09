@@ -41,6 +41,7 @@ from openai.types.realtime.realtime_audio_input_turn_detection import ServerVad
 
 import meetings
 import persona as persona_store
+import voice_profile
 from memory_api import MemoryContext, create_memory
 from persona import PERSONA_FIELDS, normalize, validate
 from prompts import (
@@ -73,6 +74,7 @@ ROBOT_ID = USER_ID  # same rule as token-server's robot_keys.py
 MEMORY = create_memory()  # Postgres memory (memory_pg/), through memory_api.py
 # Roadmap step 9: meetings, in the same database as the memory (docs/step9-schedule.md)
 MEETINGS = meetings.MeetingStore(os.getenv("MEMORY_PG_DSN", ""))
+VOICE_PROFILES = voice_profile.VoiceProfiles(os.getenv("MEMORY_PG_DSN", ""))  # step 10: forget only
 MEETING_TIMEOUT_S = 5  # a tool call or a session start waits this long for the database
 ANNOUNCE_MAX_S = 45  # the reminder announcement; the robot closes the room itself after 60 s
 FORGET_TIMEOUT_S = 5  # in a tool call, while the guest waits; retried at shutdown on failure
@@ -216,9 +218,11 @@ def local_now() -> datetime:
 
 
 async def forget_everything(user_id: str) -> None:
-    """Memory and meetings, both attempted; raises the first failure (retried at shutdown)."""
+    """Memory, meetings and the voice print, all attempted; raises the first failure (retried at
+    shutdown)."""
     results = await asyncio.gather(
-        MEMORY.forget(user_id), MEETINGS.forget(user_id), return_exceptions=True
+        MEMORY.forget(user_id), MEETINGS.forget(user_id), VOICE_PROFILES.forget(user_id),
+        return_exceptions=True,
     )
     for r in results:
         if isinstance(r, BaseException):

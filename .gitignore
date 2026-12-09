@@ -16,3 +16,7 @@ logs/
 robot-client/wakeword_debug/
 robot-client/evals/wakeword/data/
 robot-client/evals/wakeword/out/
+
+# step 10: voice ID model and the team's enrollment recordings, local only
+token-server/models/
+token-server/enroll_data/

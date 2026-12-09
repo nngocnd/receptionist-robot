@@ -32,6 +32,10 @@ services:
       CODE_LOCKOUT_S: ${CODE_LOCKOUT_S:-300}
       # Meeting reminders (step 9): reads and marks the meeting table the agent writes.
       MEMORY_PG_DSN: postgresql://${POSTGRES_USER:-receptionist}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-receptionist}
+      # Voice ID (step 10): an .onnx path inside the container (token-server/models/ is copied in).
+      VOICEID_MODEL: ${VOICEID_MODEL:-}
+      VOICEID_ACCEPT: ${VOICEID_ACCEPT:-}
+      VOICEID_MARGIN: ${VOICEID_MARGIN:-}
     volumes:
       - token-data:/data
     ports:

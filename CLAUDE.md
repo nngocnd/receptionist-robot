@@ -44,12 +44,13 @@ robot-client ──POST /token (ID code)──► token-server ──dispatch(ag
   - `activation.py`: the state machine IDLE → IDENTIFYING → CONNECTING → IN_SESSION → COOLDOWN → IDLE, driving `RobotIO` in `client.py`. Only IDLE accepts a wake or a reminder (step 9: `request_reminder`). A reminder goes IDLE → CONNECTING → IN_SESSION (announcement) → IDENTIFYING (listen window, `presence.py`).
   - `schedule.py`: polls `GET /schedule/due` every `SCHEDULE_POLL_S` and hands the earliest due meeting to the controller when it is IDLE.
   - `wakeword.py`: openWakeWord `hey_jarvis` on the raw mic (`WAKEWORD_AUDIO_SOURCE=raw|apm`), 80 ms frames at 16 kHz; a wake = score ≥ `WAKEWORD_THRESHOLD` for `WAKEWORD_PATIENCE` frames. Model missing → key press. Eval: `robot-client/evals/wakeword/`.
-  - `identify.py`: the identification slot. The ID code is typed (`console_keys.py`, cancellable); 2 wrong codes, Esc or the 20 s timeout → anonymous session. It returns the token-server grant: the client never learns or sends a `user_id`.
+  - `identify.py`: the identification slot. The ID code is typed (`console_keys.py`, cancellable); 2 wrong codes, Esc or the 20 s timeout → anonymous session. `IDENTIFY_MODE=voice` (step 10): prompt, a fixed `IDENTIFY_CLIP_S` recording, `POST /session/identify`. It returns the token-server grant: the client never learns or sends a `user_id`.
   - `audio_io.py` opens the mic once for the whole run: the tap feeds the wake word (IDLE) or identify, the WebRTC APM output feeds LiveKit only in a session. Reopened every 5 s if the device fails. It publishes the camera (`camera.py`) in a session.
 - **token-server/**: FastAPI `POST /token` with `{"identity", "code"}`.
   - No `code` (null) → anonymous session, `user_id` null. Otherwise it maps the ID code to a `user_id` (`user_codes.py`, file `USER_CODES_FILE` of SHA-256 → user id, reread on change; `new_user_code.py` adds a guest). A wrong code is 403; `CODE_MAX_FAILURES` wrong codes per robot within `CODE_LOCKOUT_S` give 429 (`attempts.py`, in memory, one worker).
   - Creates a fresh room per conversation and dispatches the agent with JSON metadata `{"user_id", "trigger", "meeting_id", "robot_id", "after_reminder"}`.
   - Step 9 (`schedule.py`): `GET /schedule/due` and `POST /session/reminder` (409 once reminded) on the `meeting` table. `after_reminder` reaches the agent only if the meeting is that guest's.
+  - Step 10 (`voiceid.py`): `POST /session/identify` (WAV body) embeds the clip with ReDimNet2 (`VOICEID_MODEL`: an .onnx path or `hub:...`), matches the `voice_profile` table (accept + margin, every decision logged) and returns a grant; unknown or any failure → anonymous. `enroll.py` enrolls team members (dev tool).
   - Robots authenticate with `x-robot-key`. `ROBOT_KEYS` stores only hashes; `new_robot_key.py` creates a key.
 - **mcp-guest/**: the building-specific tools, served over MCP.
   - `search_knowledge_base`: `kb_data/*.md`. Each `## ` section is one chunk, matched ignoring Vietnamese diacritics.
@@ -97,7 +98,7 @@ Work in this order. Finish and test a step before starting the next; do not buil
 | 7 | Rename robot (persona memory) | Done in code: `name` is a persona field, unit tests pass (`tests/test_persona.py`). Not yet tried on the robot: rename by voice, then a second session |
 | 8 | Wake word "hey jarvis" + identification slot | Done in code: unit tests pass (`robot-client/tests/`, `agent/tests/test_anonymous.py`). To do on the robot: record the eval set, run `evals/wakeword/run_eval.py`, choose the threshold and the tap point, then the manual test (`docs/step8-wakeword.md`) |
 | 9 | Meeting setup + scheduled wake-up | Done in code: unit tests pass (`agent/tests/test_meetings.py`, `token-server/tests/`, `robot-client/tests/test_schedule.py`; the Postgres ones need `MEMORY_TEST_PG_DSN`). To do: apply migration `002_meeting`, the manual test in `docs/step9-schedule.md` |
-| 10 | Voice ID (ReDimNet2) | Later |
+| 10 | Voice ID (ReDimNet2) | Milestone 1 done in code: unit tests pass (`token-server/tests/test_voiceid.py`, `robot-client/tests/test_identify.py`). To do: apply migration `003_voice_profile`, enroll 2-3 team members, the manual test in `docs/step10-voiceid.md`. Later milestones not started |
 | 11 | Camera for OpenAI/Azure | Later |
  
 ### Step 5: user identification by ID code
@@ -160,7 +161,11 @@ Design and how-to: `docs/step9-schedule.md`. It supersedes the first bullet belo
 - Built (2026-12-05): the reminder session is an announcement with `user_id` null and no audio input; whoever answers within the listen window is identified and gets a normal session. Table `meeting` (`agent/migrations/002_meeting.sql`) adds `guest_name` (the reminder says it). Token-server reads the same Postgres (`MEMORY_PG_DSN`); unset, reminders are off. `forget_guest` deletes all the guest's meetings.
  
 ### Step 10: Voice ID (ReDimNet2)
- 
+
+Design and how-to: `docs/step10-voiceid.md`.
+
+- Built (2026-12-05), Milestone 1 only: ReDimNet2 B6 as ONNX (`soniqo/ReDimNet2-B6-ONNX-FP32`, onnxruntime, no torch) in `token-server/models/` (git-ignored); temporary thresholds 0.5 / 0.1 until the eval; `forget_guest` also deletes the voice profile.
+
 - Needs enrollment: a few voice samples per guest, stored as embeddings by `user_id`.
 - It produces the same `user_id` as step 5, so memory code does not change. When confidence is low, fall back to the ID code.
  

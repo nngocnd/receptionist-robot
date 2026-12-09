@@ -3,3 +3,5 @@ fastapi
 uvicorn
 python-dotenv
 asyncpg==0.32.0  # meeting reminders (step 9), same version as agent/
+numpy
+onnxruntime==1.31.1  # voice ID (step 10): the ReDimNet2 ONNX encoder, see voiceid.py

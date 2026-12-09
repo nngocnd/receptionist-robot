@@ -2,7 +2,8 @@
 
 A file robot-client/sounds/<name>.wav (mono, 16-bit) replaces the built-in tone of that name.
 Put the recorded Vietnamese + English prompt for the ID code in sounds/ask_code.wav: until then
-ask_code is a chime, and the prompt is only printed in the terminal.
+ask_code is a chime, and the prompt is only printed in the terminal. Likewise sounds/ask_name.wav:
+the "who is speaking" prompt of voice identification (step 10).
 """
 
 import logging
@@ -36,6 +37,7 @@ def _tones(*notes: tuple[float, float]) -> np.ndarray:
 BUILT_IN = {
     "wake": lambda: _tones((660, 0.09), (880, 0.12)),  # rising: I'm listening
     "ask_code": lambda: _tones((0, 0.05), (880, 0.08), (0, 0.04), (880, 0.08)),
+    "ask_name": lambda: _tones((0, 0.05), (660, 0.08), (0, 0.04), (990, 0.12)),
     "wrong_code": lambda: _tones((440, 0.12), (0, 0.05), (440, 0.12)),
     "sleep": lambda: _tones((880, 0.09), (660, 0.09), (440, 0.15)),  # falling: back to sleep
     "error": lambda: _tones((220, 0.25), (0, 0.08), (220, 0.25)),
