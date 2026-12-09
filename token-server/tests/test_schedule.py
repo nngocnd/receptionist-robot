@@ -1,4 +1,4 @@
-"""Roadmap step 9 on token-server: GET /schedule/due, POST /session/reminder, after_reminder."""
+"""Roadmap step 9 on token-server: GET /schedule/upcoming, POST /session/reminder, after_reminder."""
 
 import asyncio
 from datetime import datetime, timedelta, timezone
@@ -36,7 +36,7 @@ class FakeSchedule:
         ok, self.claimable = self.claimable, False  # like the real one: once
         return ok
 
-    async def due(self, robot_id):
+    async def upcoming(self, robot_id):
         return []
 
     async def close(self):
@@ -68,7 +68,7 @@ def test_second_reminder_is_409(client, monkeypatch):
 
 def test_reminders_off_without_a_database(client):
     assert not main.SCHEDULE.enabled
-    assert client.get("/schedule/due", params={"identity": "robot-01"}).json() == []
+    assert client.get("/schedule/upcoming", params={"identity": "robot-01"}).json() == []
     body = {"identity": "robot-01", "meeting_id": "m-1"}
     assert client.post("/session/reminder", json=body).status_code == 503
 
@@ -133,20 +133,22 @@ m = timedelta(minutes=1)
 
 
 @needs_pg
-def test_due_returns_only_this_robots_due_pending_future_meetings(client, monkeypatch):
-    due, later, other_robot, cancelled, started = asyncio.run(_reset_and_insert([
+def test_upcoming_returns_this_robots_pending_future_reminders_within_24h(client, monkeypatch):
+    due, later, far, other_robot, cancelled, started = asyncio.run(_reset_and_insert([
         {"starts": 30 * m, "remind": -30 * m},
-        {"starts": 120 * m, "remind": 60 * m},  # reminder not due yet
+        {"starts": 120 * m, "remind": 60 * m},  # reminder not due yet: the robot sets a timer
+        {"starts": 26 * 60 * m, "remind": 25 * 60 * m},  # beyond the 24 h horizon
         {"starts": 30 * m, "remind": -30 * m, "robot_id": "robot-02"},
         {"starts": 30 * m, "remind": -30 * m, "status": "cancelled"},
         {"starts": -1 * m, "remind": -61 * m},  # started without its reminder: missed
     ]))
     monkeypatch.setattr(main, "SCHEDULE", Schedule(TEST_DSN))
-    got = client.get("/schedule/due", params={"identity": "robot-01"}).json()
-    assert [x["meeting_id"] for x in got] == [due]
+    got = client.get("/schedule/upcoming", params={"identity": "robot-01"}).json()
+    assert [x["meeting_id"] for x in got] == [due, later]  # by remind_at
     assert set(got[0]) == {"meeting_id", "remind_at", "starts_at"}  # no guest details
     assert asyncio.run(_status(started)) == "missed"
     assert asyncio.run(_status(later)) == "pending"
+    assert asyncio.run(_status(far)) == "pending"
 
 
 @needs_pg
@@ -157,7 +159,7 @@ def test_reminder_twice_is_409_and_marks_reminded(client, monkeypatch):
     assert client.post("/session/reminder", json=body).status_code == 200
     assert client.post("/session/reminder", json=body).status_code == 409
     assert asyncio.run(_status(mid)) == "reminded"
-    assert client.get("/schedule/due", params={"identity": "robot-01"}).json() == []
+    assert client.get("/schedule/upcoming", params={"identity": "robot-01"}).json() == []
 
 
 @needs_pg

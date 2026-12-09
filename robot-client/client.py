@@ -59,7 +59,9 @@ IDENTIFY_CODE_TRIES = int(os.getenv("IDENTIFY_CODE_TRIES", "2"))
 MIC_RETRY_S = 5.0
 
 # Roadmap step 9: meeting reminders (docs/step9-schedule.md)
-SCHEDULE_POLL_S = float(os.getenv("SCHEDULE_POLL_S", "30"))  # 0 turns reminders off
+# Reminders run on timers; the list is refetched at startup, after each session and every
+# SCHEDULE_REFRESH_S as a safety net. 0 turns reminders off.
+SCHEDULE_REFRESH_S = float(os.getenv("SCHEDULE_REFRESH_S", "900"))
 REMINDER_LISTEN_WINDOW_S = float(os.getenv("REMINDER_LISTEN_WINDOW_S", "30"))
 REMINDER_MAX_S = float(os.getenv("REMINDER_MAX_S", "60"))  # announcement room left after this
 REMINDER_SPEECH_DBFS = float(os.getenv("REMINDER_SPEECH_DBFS", "-35"))  # louder = someone spoke
@@ -84,6 +86,7 @@ class RobotIO:
         self._listener: SpeechGate | None = None  # after a reminder: did someone answer?
         self._key_task: asyncio.Task | None = None
         self.on_wake: Callable[[], object] = lambda: None  # set to Controller.on_wake
+        self.on_idle: Callable[[], object] = lambda: None  # set to Scheduler.poke
 
     # --- mic routing -------------------------------------------------------------------------
 
@@ -94,6 +97,7 @@ class RobotIO:
             self._key_task.cancel()
             self._key_task = None
         if state is State.IDLE:
+            self.on_idle()  # a meeting may have been booked or cancelled; a reminder may be due
             if self.detector:
                 print('\n[idle] say "hey jarvis"')
             else:
@@ -236,10 +240,10 @@ class RobotIO:
 
     # --- meeting reminders (step 9) ----------------------------------------------------------
 
-    async def fetch_due(self) -> list[dict]:
+    async def fetch_upcoming(self) -> list[dict]:
         async with httpx.AsyncClient(timeout=10) as client:
             resp = await client.get(
-                f"{TOKEN_SERVER_URL}/schedule/due",
+                f"{TOKEN_SERVER_URL}/schedule/upcoming",
                 params={"identity": ROBOT_ID},
                 headers={"x-robot-key": ROBOT_KEY},
             )
@@ -371,11 +375,12 @@ async def main() -> None:
         return controller.request_reminder(lambda: robot.fetch_reminder(m.meeting_id), m.meeting_id)
 
     tasks = [mic]
-    if SCHEDULE_POLL_S > 0:
-        scheduler = Scheduler(robot.fetch_due, start_reminder, poll_s=SCHEDULE_POLL_S)
+    if SCHEDULE_REFRESH_S > 0:
+        scheduler = Scheduler(robot.fetch_upcoming, start_reminder, refresh_s=SCHEDULE_REFRESH_S)
+        robot.on_idle = scheduler.poke
         tasks.append(asyncio.create_task(scheduler.run()))
     else:
-        log.info("meeting reminders off (SCHEDULE_POLL_S=0)")
+        log.info("meeting reminders off (SCHEDULE_REFRESH_S=0)")
     try:
         await controller.run()
     finally:

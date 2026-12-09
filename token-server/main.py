@@ -14,7 +14,7 @@ name, so every conversation is its own session. The agent gets JSON job metadata
  "robot_id": ..., "after_reminder": ... | null}.
 
 Meeting reminders (Roadmap step 9, docs/step9-schedule.md; see schedule.py):
-GET  /schedule/due?identity=robot-01            ->  [{"meeting_id", "remind_at", "starts_at"}]
+GET  /schedule/upcoming?identity=robot-01       ->  [{"meeting_id", "remind_at", "starts_at"}], next 24 h
 POST /session/reminder {"identity", "meeting_id"} ->  a grant for the announcement session, or 409
 POST /token may carry "after_reminder": the meeting just announced. It reaches the agent only if
 that meeting belongs to the guest the code identifies.
@@ -247,15 +247,16 @@ async def session_identify(
     return {**info, "identified": user_id is not None}
 
 
-@app.get("/schedule/due")
-async def schedule_due(
+@app.get("/schedule/upcoming")
+async def schedule_upcoming(
     identity: str = Query(default="robot-01", max_length=64), x_robot_key: str = Header(default="")
 ) -> list[dict]:
+    """The robot's reminders for the next 24 h; it sets a timer for each (robot-client/schedule.py)."""
     check_robot(identity, x_robot_key)
     if not SCHEDULE.enabled:
         return []
     try:
-        return await SCHEDULE.due(identity)
+        return await SCHEDULE.upcoming(identity)
     except Exception:
         log.exception("schedule query failed")
         raise HTTPException(status_code=503, detail="schedule unavailable") from None

@@ -42,14 +42,14 @@ robot-client ──POST /token (ID code)──► token-server ──dispatch(ag
  
 - **robot-client/**: a thin client.
   - `activation.py`: the state machine IDLE → IDENTIFYING → CONNECTING → IN_SESSION → COOLDOWN → IDLE, driving `RobotIO` in `client.py`. Only IDLE accepts a wake or a reminder (step 9: `request_reminder`). A reminder goes IDLE → CONNECTING → IN_SESSION (announcement) → IDENTIFYING (listen window, `presence.py`).
-  - `schedule.py`: polls `GET /schedule/due` every `SCHEDULE_POLL_S` and hands the earliest due meeting to the controller when it is IDLE.
+  - `schedule.py`: timers, not polling. Fetches `GET /schedule/upcoming` (next 24 h) at startup, on every return to IDLE (`poke()`) and every `SCHEDULE_REFRESH_S` (15 min), sleeps until the earliest `remind_at`, and hands the due meeting to the controller when it is IDLE.
   - `wakeword.py`: openWakeWord `hey_jarvis` on the raw mic (`WAKEWORD_AUDIO_SOURCE=raw|apm`), 80 ms frames at 16 kHz; a wake = score ≥ `WAKEWORD_THRESHOLD` for `WAKEWORD_PATIENCE` frames. Model missing → key press. Eval: `robot-client/evals/wakeword/`.
   - `identify.py`: the identification slot. The ID code is typed (`console_keys.py`, cancellable); 2 wrong codes, Esc or the 20 s timeout → anonymous session. `IDENTIFY_MODE=voice` (step 10): prompt, a fixed `IDENTIFY_CLIP_S` recording, `POST /session/identify`. It returns the token-server grant: the client never learns or sends a `user_id`.
   - `audio_io.py` opens the mic once for the whole run: the tap feeds the wake word (IDLE) or identify, the WebRTC APM output feeds LiveKit only in a session. Reopened every 5 s if the device fails. There is no camera (removed 2026-12-09).
 - **token-server/**: FastAPI `POST /token` with `{"identity", "code"}`.
   - No `code` (null) → anonymous session, `user_id` null. Otherwise it maps the ID code to a `user_id` (`user_codes.py`, file `USER_CODES_FILE` of SHA-256 → user id, reread on change; `new_user_code.py` adds a guest). A wrong code is 403; `CODE_MAX_FAILURES` wrong codes per robot within `CODE_LOCKOUT_S` give 429 (`attempts.py`, in memory, one worker).
   - Creates a fresh room per conversation and dispatches the agent with JSON metadata `{"user_id", "trigger", "meeting_id", "robot_id", "after_reminder"}`.
-  - Step 9 (`schedule.py`): `GET /schedule/due` and `POST /session/reminder` (409 once reminded) on the `meeting` table. `after_reminder` reaches the agent only if the meeting is that guest's.
+  - Step 9 (`schedule.py`): `GET /schedule/upcoming` and `POST /session/reminder` (409 once reminded) on the `meeting` table. `after_reminder` reaches the agent only if the meeting is that guest's.
   - Step 10 (`voiceid.py`): `POST /session/identify` (WAV body) embeds the clip with ReDimNet2 (`VOICEID_MODEL`: an .onnx path or `hub:...`), matches the `voice_profile` table (accept + margin, every decision logged) and returns a grant; unknown or any failure → anonymous. `enroll.py` enrolls team members (dev tool).
   - Robots authenticate with `x-robot-key`. `ROBOT_KEYS` stores only hashes; `new_robot_key.py` creates a key.
 - **mcp-guest/**: the building-specific tools, served over MCP.
@@ -153,7 +153,8 @@ Design and how-to: `docs/step8-wakeword.md`.
 Design and how-to: `docs/step9-schedule.md`. It supersedes the first bullet below: the tools live on `Receptionist` (`agent/meetings.py`), not in mcp-guest, because the meeting belongs to the metadata `user_id`.
  
 - mcp-guest: tools `create_meeting`, `list_meetings`, `cancel_meeting`, writing to a `Schedule` table in Postgres. Store times with a time zone (Asia/Ho_Chi_Minh).
-- The scheduler runs on robot-client, but the client never reads the database. It polls a token-server endpoint (for example `GET /schedule/due`, authenticated with `x-robot-key`).
+- The scheduler runs on robot-client, but the client never reads the database. It fetches a token-server endpoint (`GET /schedule/upcoming`, authenticated with `x-robot-key`).
+- Changed (2026-12-09): the 30 s poll of `GET /schedule/due` was replaced by timers on the robot (`docs/step9-schedule.md`, Client).
 - A reminder fires **60 minutes** before the meeting. Each meeting has a status `pending` → `reminded`, so a reminder fires once.
 - The client keeps a state: `idle` or `in_session`. If a reminder comes due during a session, it waits until the room closes, then starts the reminder session.
 - The reminder session is dispatched with `trigger: "schedule"` and the `meeting_id`. The agent speaks first and announces the meeting.
