@@ -75,12 +75,7 @@ class PostgresMemory:
 
             conn = await asyncpg.connect(self.cfg.dsn, timeout=5)
             try:
-                status = await conn.execute(
-                    "DELETE FROM episodic_memory"
-                    " WHERE occurred_at < now() - make_interval(days => $1)",
-                    self.cfg.retention_days,
-                )
-                if (n := int(status.split()[-1])) > 0:
+                if (n := await repository.prune_episodic(conn, self.cfg.retention_days)) > 0:
                     logger.info("episodic memory pruned rows=%d", n)
             finally:
                 await conn.close()

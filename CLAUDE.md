@@ -181,6 +181,6 @@ Design and how-to: `docs/step10-voiceid.md`.
  
 ## Notes
  
-- The README describes an "Expansion hooks" table (wake word, FaceID) and lists what was verified. Read it before changing the audio path.
-- Branch `backup/memory-postgres-20261203` and the `git stash` hold an earlier Postgres memory design (name-based identification, `customers` table, in-session `save_fact` tools). Step 6 did not adopt it; keep it only for reference. `agent/evals/out/` is eval output from that design.
+- The README describes an "Expansion hooks" table (wake word, voice ID) and lists what was verified. Read it before changing the audio path.
+- Branch `backup/memory-postgres-20261203` and the `git stash` hold an earlier Postgres memory design (name-based identification, `customers` table, in-session `save_fact` tools). Step 6 did not adopt it; keep it only for reference.
  

@@ -30,7 +30,7 @@ All components read one `.env` file at the repo root.
 
 ## A conversation, end to end
 
-1. **Activation.** `robot-client` waits in `wait_for_activation()`, which reads the ID code the guest types. This is the hook for a wake word, a keypad or FaceID.
+1. **Activation.** `robot-client` waits in IDLE for the wake word "hey jarvis" (`wakeword.py`, or Enter without the model), then identifies the guest (`identify.py`: the ID code typed, or the voice with `IDENTIFY_MODE=voice`). The states are in `activation.py`.
 2. **Token.** The client calls `POST /token` with `{"identity": <robot-id>, "code": <code>}` and its key in the `x-robot-key` header. `token-server`:
    - checks the key against `ROBOT_KEYS`, which holds only hashes;
    - maps the code to a user id (`USER_CODES_FILE`, hashes only); a wrong code is 403, and too many wrong codes from one robot give 429;
@@ -165,8 +165,8 @@ The agent can also be deployed with `lk agent create`, run from `agent/`. `mcp-g
 
 | Feature | Where |
 |---|---|
-| Wake word or button | `robot-client/client.py`: `wait_for_activation()` |
-| FaceID / Voice ID | Recognize on the robot or the server, but the token server must still decide the user id, as it does for ID codes. |
+| Wake word | `robot-client/wakeword.py` (`WAKEWORD_MODEL` takes a custom `.onnx`) |
+| Another way to identify | `robot-client/identify.py`: add an identifier to `IDENTIFIERS`. The token server must still decide the user id, as it does for ID codes and voice. |
 | Real visitor registry | Replace the JSON store behind `register_guest` and `lookup_guest` in `mcp-guest/server.py`. The agent doesn't change. |
 | Larger knowledge base | Swap `mcp-guest/tools/kb.py` (keyword TF-IDF over `## ` sections) for a vector index behind the same `search()`. |
 | New persona attribute | One line in `PERSONA_FIELDS`, plus its use in `prompts.render_persona`. |

@@ -82,8 +82,6 @@ To deploy the agent to LiveKit Cloud, run `lk agent create` from `agent/`, then 
 |---|---|
 | Wake word | `robot-client/wakeword.py` (openWakeWord, `WAKEWORD_MODEL` takes a custom `.onnx`) |
 | Voice ID | `robot-client/identify.py`: add an identifier to `IDENTIFIERS` (`IDENTIFY_MODE=voice`, step 10) |
-| FaceID | Recognize faces on the robot, then send the identity as participant attributes or metadata before joining |
-| FaceID memory | Recognize on the robot or the server, but the token server must still decide the user id (as it does for ID codes) |
 
 ## What was verified
 

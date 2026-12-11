@@ -37,9 +37,6 @@ class KnowledgeBase:
         n = max(len(self.chunks), 1)
         self._idf = {t: math.log(1 + n / d) for t, d in df.items()}
 
-    def full_text(self) -> str:
-        return "\n\n".join(self.chunks)
-
     def search(self, query: str, k: int = 3) -> list[str]:
         q = _tokens(query)
         scored = []

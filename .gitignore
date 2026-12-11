@@ -1,7 +1,9 @@
 .venv/
 .env
+.env.example
 credential*.json
 __pycache__/
+.pytest_cache
 *.pyc
 agent/*.db
 token-server/user_codes.json

@@ -169,8 +169,9 @@ async def forget(pool: asyncpg.Pool, user_id: str) -> int:
     return sum(int(status.split()[-1]) for status in (consent, episodic, personal))
 
 
-async def prune_episodic(pool: asyncpg.Pool, days: int) -> int:
-    """Delete episodic rows older than the retention period, for every guest."""
+async def prune_episodic(pool: asyncpg.Pool | asyncpg.Connection, days: int) -> int:
+    """Delete episodic rows older than the retention period, for every guest. Called at worker
+    prewarm (store.warm_up), on a connection of its own."""
     status = await pool.execute(
         "DELETE FROM episodic_memory WHERE occurred_at < now() - make_interval(days => $1)", days
     )
